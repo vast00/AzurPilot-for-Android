@@ -22,10 +22,18 @@ import kotlin.concurrent.thread
  * Provides primary-display operations to PRoot within the app domain. A single listener thread
  * handles requests from the same UID in order.
  */
-internal class PrimaryDisplayBridge(private val primarySelected: () -> Boolean) {
+internal class PrimaryDisplayBridge(
+    private val primarySelected: () -> Boolean,
+    private val ensureResolution: suspend () -> Boolean,
+) {
     @Volatile
     private var listener: LocalServerSocket? = null
-    private val device by lazy { PrimaryDisplayDevice(primarySelected) }
+    private val device by lazy { PrimaryDisplayDevice(primarySelected, ensureResolution) }
+
+    /** 任务开始前把游戏切回主屏前台。 / Brings the game back to the foreground before a run starts. */
+    suspend fun bringGameToFront() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) device.bringGameToFront()
+    }
 
     /** 返回进程内的监听状态。 / Reports whether the in-process listener is running. */
     val isRunning: Boolean get() = listener != null

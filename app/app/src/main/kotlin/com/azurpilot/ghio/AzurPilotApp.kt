@@ -138,6 +138,7 @@ class AzurPilotApp : Application() {
         val runController = koin.get<AzurPilotRunController>()
         runController.selectConfig(com.azurpilot.ghio.proot.AzurPilotRunState.DEFAULT_CONFIG)
         runController.start()
+        koin.get<com.azurpilot.ghio.service.PrimaryResolutionSwitch>().watch(runController.state)
         koin.get<com.azurpilot.ghio.provision.RuntimeAutoUpdater>().start()
         // 富接口：与 /android/… 薄接口并存。实例选择归 repository 自己管，
         // 首次进入时对齐运行控制器选的那个配置——否则原生界面一打开就是空实例。

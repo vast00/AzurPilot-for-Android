@@ -118,6 +118,11 @@ class RunForegroundService : Service() {
         ) {
             if (run.runnerAlive) runController.stopRunner() else if (run.toolAlive) runController.stopTool()
         }
+        if (intent?.action == ACTION_START_PRIMARY && snapshot.runMode == RunMode.FOREGROUND &&
+            run.reachable && !run.busy && !run.runnerAlive && !run.toolAlive
+        ) {
+            runController.startRunner()
+        }
         if (isTerminal(snapshot, proot)) {
             stopNow()
         } else {
@@ -270,6 +275,16 @@ class RunForegroundService : Service() {
                 PendingIntent.FLAG_IMMUTABLE,
             )
             builder.addAction(0, getString(R.string.hangar_stop), stop)
+        } else if (snapshot.runMode == RunMode.FOREGROUND && run.reachable && run.statusKnown && !run.busy &&
+            !run.runnerAlive && !run.toolAlive
+        ) {
+            // 在游戏里拉下通知栏点开始，游戏本就在前台，首个任务不会误判后重启。
+            val start = PendingIntent.getService(
+                this, 2,
+                Intent(this, RunForegroundService::class.java).setAction(ACTION_START_PRIMARY),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, getString(R.string.hangar_start), start)
         }
         return builder.build()
     }
@@ -301,6 +316,7 @@ class RunForegroundService : Service() {
         private const val CHANNEL_ID = "run_execution"
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP_PRIMARY = "com.azurpilot.ghio.action.STOP_PRIMARY_RUN"
+        private const val ACTION_START_PRIMARY = "com.azurpilot.ghio.action.START_PRIMARY_RUN"
 
         /**
          * 拉起保活服务；失败只记日志（系统限制启动时不至于崩调用方）

@@ -3,6 +3,7 @@ package com.azurpilot.ghio.di
 import com.azurpilot.ghio.domain.RunMode
 import com.azurpilot.ghio.service.HostState
 import com.azurpilot.ghio.service.PrimaryDisplayBridge
+import com.azurpilot.ghio.service.PrimaryResolutionSwitch
 import com.azurpilot.ghio.settings.AppSettingsManager
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.qualifier.named
@@ -23,7 +24,11 @@ import org.koin.dsl.module
 val hostModule = module {
     single {
         val settings = get<AppSettingsManager>()
-        PrimaryDisplayBridge { settings.loaded.value && settings.runMode.value == RunMode.FOREGROUND }
+        PrimaryDisplayBridge(
+            primarySelected = { settings.loaded.value && settings.runMode.value == RunMode.FOREGROUND },
+            ensureResolution = { get<PrimaryResolutionSwitch>().prepare() },
+        )
     }
-    single { HostState(androidContext(), get(), get(), get(named<AppCoroutineScope>()), get(), get()) }
+    single { PrimaryResolutionSwitch(androidContext(), get(), get(), get(named<AppCoroutineScope>())) }
+    single { HostState(androidContext(), get(), get(), get(named<AppCoroutineScope>()), get(), get(), get()) }
 }

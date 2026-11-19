@@ -52,6 +52,7 @@ class HostState internal constructor(
     private val scope: CoroutineScope,
     private val appSettings: AppSettingsManager,
     private val primaryBridge: PrimaryDisplayBridge,
+    private val resolutionSwitch: PrimaryResolutionSwitch,
 ) {
 
     private val _snapshot = MutableStateFlow(HostSnapshot())
@@ -86,6 +87,8 @@ class HostState internal constructor(
                         } else false,
                     )
                 }
+                // 特权进程刚连上时重判环境，撤掉之前自动改分辨率失败留下的提示。
+                if (state == PrivilegedServiceState.Connected) probeBridgeNow()
             }
         }
         scope.launch(AppDispatchers.IO) {
@@ -143,6 +146,13 @@ class HostState internal constructor(
             if (selected == RunMode.BACKGROUND) ensureVirtualDisplay()
             selected
         }
+        // 主屏模式在任务启动前把非 16:9 的主屏临时改成 16:9，结束后由 PrimaryResolutionSwitch 撤回。
+        if (mode == RunMode.FOREGROUND && !resolutionSwitch.prepare()) {
+            probeBridgeNow()
+            return false
+        }
+        // 主屏模式的启动入口都会走到这里；先把游戏切回前台，首个任务才不会把它当成未运行而重启。
+        if (mode == RunMode.FOREGROUND) primaryBridge.bringGameToFront()
         probeBridgeNow()
         val current = _snapshot.value
         return current.runMode == mode && when (mode) {
@@ -204,7 +214,9 @@ class HostState internal constructor(
 
     private fun primaryDisplayIssue(): HostEnvironmentIssue? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return HostEnvironmentIssue.PRIMARY_ANDROID_UNSUPPORTED
-        if (!PrimaryDisplayDevice.has720p(context)) return HostEnvironmentIssue.PRIMARY_RESOLUTION_REQUIRED
+        if (!PrimaryDisplayDevice.has720p(context) && !resolutionSwitch.canSwitch()) {
+            return HostEnvironmentIssue.PRIMARY_RESOLUTION_REQUIRED
+        }
         if (!AccessibilityHelperService.isConnected.value) return HostEnvironmentIssue.PRIMARY_ACCESSIBILITY_REQUIRED
         return if (primaryBridge.isRunning) null else HostEnvironmentIssue.PRIMARY_BRIDGE_UNAVAILABLE
     }

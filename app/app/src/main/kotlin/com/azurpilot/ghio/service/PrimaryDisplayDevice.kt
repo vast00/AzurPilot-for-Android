@@ -8,8 +8,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Point
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.PowerManager
@@ -23,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -34,10 +38,21 @@ import kotlin.coroutines.resumeWithException
  * framework operations run on main, pixel conversion on a dedicated thread.
  */
 @RequiresApi(Build.VERSION_CODES.R)
-internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
+internal class PrimaryDisplayDevice(
+    private val isActive: () -> Boolean,
+    private val ensureResolution: suspend () -> Boolean,
+) {
     private var lastCaptureAt = -CAPTURE_INTERVAL_MS
     private var restartPackage: String? = null
     private val pixels = IntArray(WIDTH * HEIGHT)
+    private val frame = ByteArray(WIDTH * HEIGHT * 3)
+    private val scaleTarget: Bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+    private val scaleCanvas = Canvas(scaleTarget)
+    private val scaleRect = Rect(0, 0, WIDTH, HEIGHT)
+    private val scalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    /** 窗口 id 到包名的缓存，只在主线程读写。 / Window id to package cache, accessed on main only. */
+    private val windowPackages = HashMap<Int, String>()
 
     /**
      * 返回当前主屏焦点包名，供运行时判断游戏是否在前台。
@@ -66,6 +81,41 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
         service.startActivity(intent, options.toBundle())
         if (restart) restartPackage = null
+        // 记住运行时启动的游戏入口，供下次点「开始」时把它切回前台。
+        service.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_GAME_COMPONENT, target.flattenToString()).apply()
+    }
+
+    /**
+     * 任务开始前收起通知栏，并把后台的游戏切回主屏前台（不重启），避免首个任务误判游戏未运行而重启。
+     *
+     * Before a run starts, collapses the notification shade and brings the backgrounded game back to
+     * the foreground without restarting it, so the first task does not mistake it for not running.
+     */
+    suspend fun bringGameToFront() = withContext(Dispatchers.Main.immediate) {
+        val service = AccessibilityHelperService.connectedService ?: return@withContext
+        if (!isActive() || !service.isInteractive()) return@withContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        }
+        val target = service.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_GAME_COMPONENT, null)?.let(ComponentName::unflattenFromString)
+            ?: return@withContext
+        // 通知栏收起有动画，稍等再读焦点。
+        delay(FRONT_SETTLE_MS)
+        if (service.readFocusedPackage() == target.packageName) return@withContext
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            component = target
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+        runCatching { service.startActivity(intent, options.toBundle()) }
+            .onFailure { Timber.w(it, "Could not bring the game to the foreground") }
+        repeat(FRONT_WAIT_POLLS) {
+            if (service.readFocusedPackage() == target.packageName) return@withContext
+            delay(FRONT_SETTLE_MS)
+        }
+        Timber.w("Game did not take focus before the run started")
     }
 
     /**
@@ -84,9 +134,10 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
     }
 
     /**
-     * 截取 1280×720 的 BGR 帧。在系统截图限流时短暂等待，始终交付新帧。
+     * 截取主屏并交付 1280×720 的 BGR 帧。主屏高于 720p 时按比例缩小。在系统截图限流时短暂等待，始终交付新帧。
      *
-     * Captures a 1280×720 BGR frame. Briefly waits on system throttling and always returns a new frame.
+     * Captures the default display as a 1280×720 BGR frame, downscaling 16:9 screens above 720p.
+     * Briefly waits on system throttling and always returns a new frame.
      */
     suspend fun capture(packageName: String): ByteArray {
         val result = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
@@ -96,7 +147,7 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
                 frame = withContext(Dispatchers.Main.immediate) {
                     val service = service()
                     service.requireGame(packageName)
-                    if (!service.hasLandscape720p()) return@withContext null
+                    if (service.landscapeSize() == null) return@withContext null
                     lastCaptureAt = SystemClock.uptimeMillis()
                     captureOnMain(service)
                 }
@@ -104,19 +155,19 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
                 if (frame == null) delay(CAPTURE_INTERVAL_MS)
             }
             frame
-        } ?: throw PrimaryDisplayException("capture_unavailable", "No 1280x720 landscape screenshot")
+        } ?: throw PrimaryDisplayException("capture_unavailable", "No 16:9 landscape screenshot")
         withContext(Dispatchers.Main.immediate) {
             val service = service()
             service.requireGame(packageName)
-            check(service.hasLandscape720p()) { "Primary display must be 1280x720 in landscape" }
+            checkNotNull(service.landscapeSize()) { "Primary display must be 16:9 in landscape" }
         }
         return result
     }
 
     /**
-     * 在当前游戏的横屏像素坐标中执行触摸，等待系统确认完成。
+     * 在 1280×720 坐标空间中执行触摸，按主屏实际分辨率放大后派发，等待系统确认完成。
      *
-     * Performs a touch in the foreground game's landscape pixel space and waits for completion.
+     * Performs a touch given in 1280×720 space, scaled to the real landscape resolution, and waits for completion.
      */
     suspend fun gesture(packageName: String, x1: Int, y1: Int, x2: Int, y2: Int, duration: Long) {
         require(x1 in 0 until WIDTH && x2 in 0 until WIDTH && y1 in 0 until HEIGHT && y2 in 0 until HEIGHT) {
@@ -126,10 +177,13 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
         withContext(Dispatchers.Main.immediate) {
             val service = service()
             service.requireGame(packageName)
-            check(service.hasLandscape720p()) { "Primary display must be 1280x720 in landscape" }
+            val real = checkNotNull(service.landscapeSize()) { "Primary display must be 16:9 in landscape" }
+            // 取像素中心再放大，避免高分辨率下点击整体偏向左上。
+            fun sx(x: Int) = ((x + 0.5f) * real.x / WIDTH).coerceAtMost(real.x - 1f)
+            fun sy(y: Int) = ((y + 0.5f) * real.y / HEIGHT).coerceAtMost(real.y - 1f)
             val path = Path().apply {
-                moveTo(x1.toFloat(), y1.toFloat())
-                if (x1 != x2 || y1 != y2) lineTo(x2.toFloat(), y2.toFloat())
+                moveTo(sx(x1), sy(y1))
+                if (x1 != x2 || y1 != y2) lineTo(sx(x2), sy(y2))
             }
             val gesture = GestureDescription.Builder()
                 .setDisplayId(Display.DEFAULT_DISPLAY)
@@ -160,22 +214,55 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
     private fun AccessibilityHelperService.requireInteractive() =
         check(isInteractive()) { "Keep the primary display on and unlocked" }
 
-    private fun AccessibilityHelperService.requireGame(packageName: String) {
-        check(has720p(this)) { "Primary display must be set to 720p" }
+    private suspend fun AccessibilityHelperService.requireGame(packageName: String) {
+        // App 中途重启后运行时会接着跑，此时分辨率可能已被撤回，先尝试切回 16:9 再判定。
+        if (!has720p(this)) ensureResolution()
+        check(has720p(this)) { "Primary display must be 16:9 at 720p or higher" }
         requireInteractive()
         if (focusedPackage() != packageName) {
             throw PrimaryDisplayException("game_not_foreground", "Game is not in the foreground: $packageName")
         }
     }
 
+    /**
+     * 返回主屏焦点窗口的包名；暂时读不到时短暂重试，仍读不到返回空串。
+     *
+     * Returns the focused window's package on the default display, briefly retrying while it is
+     * temporarily unreadable, or an empty string.
+     */
+    private suspend fun AccessibilityHelperService.focusedPackage(): String {
+        repeat(FOCUS_RETRIES) {
+            readFocusedPackage()?.let { return it }
+            delay(FOCUS_RETRY_MS)
+        }
+        Timber.w("Focused window package unavailable after %d attempts", FOCUS_RETRIES)
+        return ""
+    }
+
+    /**
+     * 读取一次焦点窗口包名；没有焦点窗口或根节点暂不可读时返回 null。
+     *
+     * Reads the focused window's package once; returns null when no window is focused or its
+     * root is temporarily unreadable.
+     */
     @Suppress("DEPRECATION")
-    private fun AccessibilityHelperService.focusedPackage(): String {
+    private fun AccessibilityHelperService.readFocusedPackage(): String? {
         // windows 只查询默认显示器，不能从当前聚焦的虚拟屏取包名。
         val windows = windows
         try {
-            val root = windows.firstOrNull { it.isFocused }?.root ?: return ""
+            // 切换 Activity 的间隙可能没有焦点窗口，不能当成游戏已退出。
+            val focused = windows.firstOrNull { it.isFocused } ?: return null
+            // 游戏主线程忙于加载时取根节点会超时返回 null，此时沿用该窗口之前读到的包名。
+            val root = focused.root ?: return windowPackages[focused.id].also {
+                Timber.w("Focused window %d root unavailable; cached=%s", focused.id, it)
+            }
             try {
-                return root.packageName?.toString().orEmpty()
+                val packageName = root.packageName?.toString().orEmpty()
+                if (packageName.isNotEmpty()) {
+                    if (windowPackages.size >= WINDOW_CACHE_SIZE) windowPackages.clear()
+                    windowPackages[focused.id] = packageName
+                }
+                return packageName
             } finally {
                 root.recycle()
             }
@@ -184,8 +271,9 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
         }
     }
 
-    private fun AccessibilityHelperService.hasLandscape720p(): Boolean =
-        size(this)?.let { it.x == WIDTH && it.y == HEIGHT } == true
+    /** 主屏为受支持的横屏尺寸时返回它，否则返回 null。 / Returns the landscape size when supported, else null. */
+    private fun AccessibilityHelperService.landscapeSize(): Point? =
+        size(this)?.takeIf { it.x > it.y && isSupported(it) }
 
     private suspend fun captureOnMain(service: AccessibilityHelperService): ByteArray? =
         suspendCancellableCoroutine { continuation ->
@@ -193,7 +281,8 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
                 override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
                     screenshot.hardwareBuffer.use { buffer ->
                         if (!continuation.isActive) return
-                        if (buffer.width != WIDTH || buffer.height != HEIGHT) {
+                        // 截图与逻辑尺寸不一致说明正在旋转，丢弃这一帧。
+                        if (buffer.width <= buffer.height || !isSupported(Point(buffer.width, buffer.height))) {
                             continuation.resume(null)
                             return
                         }
@@ -202,14 +291,21 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
                             try {
                                 val copy = checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false))
                                 try {
-                                    copy.getPixels(pixels, 0, WIDTH, 0, 0, WIDTH, HEIGHT)
+                                    if (copy.width == WIDTH && copy.height == HEIGHT) {
+                                        copy.getPixels(pixels, 0, WIDTH, 0, 0, WIDTH, HEIGHT)
+                                    } else {
+                                        // 上游模板按 1280×720 制作；缩小到复用的位图，避免每帧再分配一张。
+                                        scaleCanvas.drawBitmap(copy, null, scaleRect, scalePaint)
+                                        scaleTarget.getPixels(pixels, 0, WIDTH, 0, 0, WIDTH, HEIGHT)
+                                    }
                                 } finally {
                                     copy.recycle()
                                 }
                             } finally {
                                 bitmap.recycle()
                             }
-                            val bgr = ByteArray(WIDTH * HEIGHT * 3)
+                            // 桥接层逐个请求串行处理并在下一帧前写完，复用同一块缓冲以免每帧产生 2.7MB 垃圾。
+                            val bgr = frame
                             var offset = 0
                             for (pixel in pixels) {
                                 bgr[offset++] = pixel.toByte()
@@ -248,13 +344,23 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
                 ?.let { display -> Point().also(display::getRealSize) }
 
         /**
-         * 校验主屏的逻辑尺寸，允许游戏启动前的竖屏。
+         * 校验主屏的逻辑尺寸为 16:9 且不低于 720p，允许游戏启动前的竖屏。
          *
-         * Validates the logical display size, allowing portrait before the game starts.
+         * Validates a 16:9 logical display size of at least 720p, allowing portrait before the game starts.
          */
-        fun has720p(context: Context): Boolean = size(context)?.let {
-            minOf(it.x, it.y) == HEIGHT && maxOf(it.x, it.y) == WIDTH
-        } == true
+        fun has720p(context: Context): Boolean = size(context)?.let(::isSupported) == true
+
+        /**
+         * 判断尺寸是否为严格 16:9 且短边不低于 720。其他比例缩放后会变形，模板无法匹配。
+         *
+         * Returns whether the size is exactly 16:9 with a short side of at least 720.
+         * Other ratios would distort when scaled and break template matching.
+         */
+        fun isSupported(size: Point): Boolean {
+            val long = maxOf(size.x, size.y)
+            val short = minOf(size.x, size.y)
+            return short >= HEIGHT && long * HEIGHT == short * WIDTH
+        }
 
         private val screenshotExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "azurpilot-primary-capture").apply { isDaemon = true }
@@ -264,6 +370,13 @@ internal class PrimaryDisplayDevice(private val isActive: () -> Boolean) {
         private val CAPTURE_INTERVAL_MS = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) 1_050L else 350L
         private const val CAPTURE_TIMEOUT_MS = 5_000L
         private const val GESTURE_CALLBACK_TIMEOUT_MS = 2_000L
+        private const val PREFS_NAME = "primary_display"
+        private const val KEY_GAME_COMPONENT = "game_component"
+        private const val FRONT_SETTLE_MS = 300L
+        private const val FRONT_WAIT_POLLS = 10
+        private const val FOCUS_RETRIES = 10
+        private const val FOCUS_RETRY_MS = 200L
+        private const val WINDOW_CACHE_SIZE = 32
     }
 }
 
