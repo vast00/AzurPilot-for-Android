@@ -135,7 +135,13 @@ def build_frontend(module, root):
     previous = directory / '.android-dist.previous'
     shutil.rmtree(temporary, ignore_errors=True)
     command = module.npm_command()
-    module._install_dependencies(command, directory, {})
+    # 新版上游由 _ensure_dependencies 选择 npm install/ci 并复用已装依赖；旧版只有三参数安装。
+    # Newer upstream picks npm install/ci and reuses installed deps; older only has the 3-arg install.
+    ensure = getattr(module, '_ensure_dependencies', None)
+    if ensure is not None:
+        ensure(command, directory, {})
+    else:
+        module._install_dependencies(command, directory, {})
     try:
         subprocess.run([*command, 'run', 'build', '--', '--outDir', str(temporary.resolve())],
                        cwd=directory, check=True, timeout=600, capture_output=True, text=True,

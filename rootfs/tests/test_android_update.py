@@ -109,7 +109,7 @@ class LocalUpdateTest(unittest.TestCase):
                          'rootfs_version': 'factory-image-1234567890'}
         adapter.write_json(self.root / 'BUILD_MANIFEST', self.manifest)
         self.frontend = SimpleNamespace(source_fingerprint=fingerprint, npm_command=npm_command,
-                                        _install_dependencies=lambda cmd, directory, flags:
+                                        _ensure_dependencies=lambda cmd, directory, flags:
                                         subprocess.run([*cmd, 'ci', '--no-audit', '--no-fund'],
                                                        cwd=directory, check=True, capture_output=True),
                                         android_manifest=lambda root: json.loads(
