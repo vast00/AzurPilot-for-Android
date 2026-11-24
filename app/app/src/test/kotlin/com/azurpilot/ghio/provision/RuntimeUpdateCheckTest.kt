@@ -101,6 +101,43 @@ class RuntimeUpdateCheckTest {
     }
 
     @Test
+    fun `release equal to deployed image never rolls back hot updated source`() {
+        // 设备实测：镜像 a1cf1b541a36 热更到 6e285a72，发布版仍是该镜像。
+        val deployed = "a1cf1b541a36-9115218cfb"
+        val installed = runtimeVersionWithSource(deployed, deployed, "6e285a72a43c" + "c".repeat(28))
+        assertEquals("6e285a72a43c-9115218cfb", installed)
+        assertFalse(runtimeUpdateNeeded(installed, deployed, deployed))
+        val result = RuntimeUpdateCheck(
+            checked = true, installedVersion = installed, latestVersion = deployed,
+            deployedVersion = deployed,
+        )
+        assertFalse(result.available)
+        assertFalse(result.commitOnly)
+    }
+
+    @Test
+    fun `new release after a hot update is still offered`() {
+        val installed = runtimeVersionWithSource(oldVersion, oldVersion, currentCommit)
+        val sameInputs = "${"c".repeat(12)}-a283a2161a"
+        val newInputs = RuntimeUpdateCheck(
+            checked = true, installedVersion = installed, latestVersion = "${"c".repeat(12)}-77bde9b306",
+            deployedVersion = oldVersion,
+        )
+        assertTrue(newInputs.available)
+        assertFalse(newInputs.commitOnly)
+        val newCommit = newInputs.copy(latestVersion = sameInputs)
+        assertTrue(newCommit.available)
+        assertTrue(newCommit.commitOnly)
+    }
+
+    @Test
+    fun `fresh install without hot update keeps prior behavior`() {
+        assertTrue(runtimeUpdateNeeded(oldVersion, latestVersion, oldVersion))
+        assertFalse(runtimeUpdateNeeded(oldVersion, oldVersion, oldVersion))
+        assertTrue(runtimeUpdateNeeded(null, latestVersion, null))
+    }
+
+    @Test
     fun `unchecked failed or missing release does not show update`() {
         val pending = RuntimeUpdateCheck(installedVersion = oldVersion, latestVersion = latestVersion)
         assertFalse(pending.available)

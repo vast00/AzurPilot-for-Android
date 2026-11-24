@@ -228,7 +228,7 @@ class RuntimeAutoUpdater(
                 ?: throw IOException("发布渠道暂无 $abi 的 Runtime")
 
             val installed = provisioner.installedVersion()
-            if (!runtimeUpdateNeeded(installed, runtime.version)) {
+            if (!runtimeUpdateNeeded(installed, runtime.version, provisioner.deployedVersion())) {
                 Timber.d(
                     "auto update: AP is up-to-date (installed=%s latest=%s)", installed, runtime.version,
                 )

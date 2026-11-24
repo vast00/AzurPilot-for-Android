@@ -148,6 +148,7 @@ class RootfsProvisioner(
             }.onSuccess { version ->
                 val result = RuntimeUpdateCheck(
                     checked = true, latestVersion = version, installedVersion = installedVersion(),
+                    deployedVersion = deployedVersion(),
                 )
                 _updateCheck.value = result
                 Timber.i(
@@ -157,7 +158,7 @@ class RootfsProvisioner(
             }.onFailure { error ->
                 _updateCheck.value = RuntimeUpdateCheck(
                     checked = true, installedVersion = installedVersion(),
-                    error = error.message ?: "检查失败",
+                    deployedVersion = deployedVersion(), error = error.message ?: "检查失败",
                 )
             }
         }
@@ -343,7 +344,8 @@ class RootfsProvisioner(
         } ?: deployed
     }
 
-    private fun deployedVersion(): String? =
+    /** 已部署镜像的原始版本（.provisioned），热更不改它；在 IO 线程读取。 / The deployed image version; IO thread. */
+    internal fun deployedVersion(): String? =
         runCatching { markerFile.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
 
     /**
@@ -353,7 +355,9 @@ class RootfsProvisioner(
      * the queried release version and errors.
      */
     internal fun refreshSourceUpdateCheck() {
-        _updateCheck.update { it.copy(installedVersion = installedVersion()) }
+        _updateCheck.update {
+            it.copy(installedVersion = installedVersion(), deployedVersion = deployedVersion())
+        }
     }
 
     /**
@@ -369,6 +373,7 @@ class RootfsProvisioner(
         val installed = installedVersion()
         _updateCheck.value = RuntimeUpdateCheck(
             checked = true, latestVersion = installed, installedVersion = installed,
+            deployedVersion = deployedVersion(),
         )
     }
 
@@ -510,7 +515,7 @@ class RootfsProvisioner(
             ?: throw IOException("设备架构不受支持：${Build.SUPPORTED_ABIS.firstOrNull()}，需要 ${RuntimeArch.SUPPORTED.joinToString()}")
         val runtime = parseRuntime(info, abi)
             ?: throw IOException("发布渠道暂无 $abi 的 Runtime")
-        if (isInstalled() && !runtimeUpdateNeeded(installedVersion(), runtime.version)) return false
+        if (isInstalled() && !runtimeUpdateNeeded(installedVersion(), runtime.version, deployedVersion())) return false
         checkDisk()
         val archive = File(app.filesDir, "rootfs-update.tar.xz")
         try {
