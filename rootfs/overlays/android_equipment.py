@@ -64,16 +64,64 @@ def patch_ap_module(module):
         module.logger.warning('未从 Android 剪贴板读取到有效装备码')
         return None
 
+    def input_with_textbox(self, code):
+        # 与上游相同的点击输入框 + 输入 + 等待预览，去掉主屏不可用的 fastinput 输入法兜底。
+        # Same click-input-wait flow as upstream, without the fastinput IME fallback.
+        module.logger.info(f'代码输入: {code}')
+        for _ in range(2):
+            click_timer = module.Timer(1, count=3)
+            textbox_clicked = False
+            for _ in self.loop(timeout=5):
+                if textbox_clicked and self._code_input_adb(code):
+                    break
+                if click_timer.reached_and_reset():
+                    self.device.click(module.EQUIPMENT_CODE_TEXTBOX)
+                    textbox_clicked = True
+            else:
+                continue
+            if self._code_wait_preview_loaded():
+                return True
+        module.logger.warning('装备码加载失败')
+        return False
+
+    def export_code(self):
+        # 确认本轮复制后只经 Android 桥读取，不准备 u2 剪贴板后端。
+        # Reads only through the Android bridge after confirming this copy.
+        if not self._code_copy():
+            return None
+        return self._clipboard_adb()
+
     replacements = {
         'equipment_code_supported': supported,
-        'set_fastinput_ime': lambda self: None,
         '_code_input_adb': input_code,
-        # Android 失败时继续由上游预览检查和换船保护收尾，不能退回主屏 u2。
-        '_code_input_uiautomator2': lambda self, code: False,
-        '_clipboard_get': read_code,
     }
+    if hasattr(handler, '_clipboard_get'):
+        # 11-12 之前的上游：输入失败退回 u2，导出前开 fastinput，经 _clipboard_get 读取。
+        # Upstream before 2026-11-12: u2 input fallback, fastinput before export, _clipboard_get.
+        replacements.update({
+            'set_fastinput_ime': lambda self: None,
+            # Android 失败时继续由上游预览检查和换船保护收尾，不能退回主屏 u2。
+            '_code_input_uiautomator2': lambda self, code: False,
+            '_clipboard_get': read_code,
+        })
+    else:
+        # 新上游：输入失败退回 fastinput 输入法，导出读不到时退回 u2 剪贴板。
+        # Newer upstream: fastinput IME input fallback and u2 clipboard export fallback.
+        replacements.update({
+            '_code_input': input_with_textbox,
+            '_clipboard_adb': read_code,
+            '_code_export': export_code,
+        })
+    missing = [name for name in replacements if not callable(getattr(handler, name, None))]
+    if missing:
+        # 上游再改结构时不接管，避免导入期异常拖垮所有战斗任务；装备码由能力检查关闭。
+        # On unknown upstream layouts, skip patching so imports never fail; equipment codes stay off.
+        module.logger.warning(f'Android 装备码适配与当前源码不匹配（缺少 {", ".join(missing)}），已停用装备码')
+        replacements = {'equipment_code_supported': lambda self: False}
     for name, replacement in replacements.items():
-        setattr(handler, name, android_only(getattr(handler, name), replacement))
+        original = getattr(handler, name, None)
+        if callable(original):
+            setattr(handler, name, android_only(original, replacement))
     handler._android_equipment_adapter = True
 
 
