@@ -5,6 +5,7 @@ Mirrors verified GitHub release artifacts to CNB without rebuilding or re-signin
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import json
@@ -27,6 +28,14 @@ RELEASE_TAG = "azurpilot-android-latest"
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 FRONTEND = re.compile(r"frontend-[0-9a-f]{40}\.tar\.xz")
+VERSIONED_APK = re.compile(
+    r"AzurPilot-Android-\d+\.\d+\.\d+-((?:(?:arm64-v8a|x86_64)-)?(?:full|update))-[0-9a-f]{16}\.apk"
+)
+VERSIONED_RUNTIME = re.compile(r"(rootfs-(?:arm64-v8a|x86_64))-[0-9a-f]{16}\.tar\.xz")
+LEGACY_APK = re.compile(r"AzurPilot-Android-(\d+\.\d+\.\d+)-.+\.apk")
+UPLOAD_WORKERS = 3
+UPLOAD_ATTEMPT_SECONDS = 90 * 60
+UPLOAD_SOCKET_SECONDS = 120
 
 
 def digest(path: Path, algorithm: str = "sha256") -> str:
@@ -62,7 +71,18 @@ def asset_entries(manifest: dict) -> list[tuple[dict, str]]:
         entries.append((manifest["fullApks"][abi], f"AzurPilot-Android-{version}-{abi}-full.apk"))
         if "updateApks" in manifest:
             entries.append((manifest["updateApks"][abi], f"AzurPilot-Android-{version}-{abi}-update.apk"))
-    return entries
+    resolved = []
+    for entry, legacy in entries:
+        checksum = entry.get("sha256")
+        if not isinstance(checksum, str) or not SHA256.fullmatch(checksum):
+            raise ValueError(f"Invalid asset checksum: {legacy}")
+        suffix = ".apk" if legacy.endswith(".apk") else ".tar.xz"
+        immutable = f"{legacy.removesuffix(suffix)}-{checksum[:16]}{suffix}"
+        name = unquote(entry["url"].rsplit("/", 1)[-1])
+        if name not in (legacy, immutable):
+            raise ValueError(f"Unexpected GitHub asset URL: {legacy}")
+        resolved.append((entry, name))
+    return resolved
 
 
 def validate_source_urls(manifest: dict, github_repo: str, github_tag: str) -> None:
@@ -74,10 +94,35 @@ def validate_source_urls(manifest: dict, github_repo: str, github_tag: str) -> N
     for entry, filename in asset_entries(manifest):
         if unquote(entry["url"]) != unquote(base + quote(filename, safe="")):
             raise ValueError(f"Unexpected GitHub asset URL: {filename}")
-        if not isinstance(entry.get("sha256"), str) or not SHA256.fullmatch(entry["sha256"]):
-            raise ValueError(f"Invalid asset checksum: {filename}")
         if type(entry.get("size")) is not int or entry["size"] <= 0:
             raise ValueError(f"Invalid asset size: {filename}")
+
+
+def retained_payload_names(assets: list[dict], current: set[str]) -> set[str]:
+    """保留当前下载载荷、每种带哈希附件的最近两份旧文件及最近三版旧式 APK。
+
+    Keeps the current payloads, two recent hash-named predecessors per kind and three legacy APK versions.
+    """
+    retained = set(current)
+    previous_by_kind = {}
+    legacy_by_version = {}
+    for asset in assets:
+        name = asset["name"]
+        match = VERSIONED_APK.fullmatch(name) or VERSIONED_RUNTIME.fullmatch(name)
+        if match:
+            if name not in current:
+                previous_by_kind.setdefault(match[1], []).append(asset)
+        elif match := LEGACY_APK.fullmatch(name):
+            version = tuple(map(int, match[1].split(".")))
+            legacy_by_version.setdefault(version, []).append(name)
+        elif name in {f"rootfs-{abi}.tar.xz" for abi in ABIS}:
+            retained.add(name)
+    for older in previous_by_kind.values():
+        latest = sorted(older, key=lambda asset: asset.get("created_at") or "", reverse=True)
+        retained.update(asset["name"] for asset in latest[:2])
+    for version in sorted(legacy_by_version, reverse=True)[:3]:
+        retained.update(legacy_by_version[version])
+    return retained
 
 
 def download(source: Path, github_repo: str, github_tag: str) -> None:
@@ -161,12 +206,10 @@ def prepare(source: Path, output: Path, github_repo: str, github_tag: str,
             shutil.copyfile(path, target)
     cnb = copy.deepcopy(manifest)
     base = f"{WEB_ENDPOINT}/{cnb_repo}/-/releases/download/{tag}/"
-    cnb["apkUrl"] = base + f"AzurPilot-Android-{cnb['versionName']}-update.apk"
-    for abi in ABIS:
-        cnb["runtimes"][abi]["url"] = base + f"rootfs-{abi}.tar.xz"
-        cnb["fullApks"][abi]["url"] = base + f"AzurPilot-Android-{cnb['versionName']}-{abi}-full.apk"
-        if "updateApks" in cnb:
-            cnb["updateApks"][abi]["url"] = base + f"AzurPilot-Android-{cnb['versionName']}-{abi}-update.apk"
+    (_, apk_name), *nested = asset_entries(cnb)
+    cnb["apkUrl"] = base + apk_name
+    for entry, name in nested:
+        entry["url"] = base + name
     arm64 = cnb["runtimes"]["arm64-v8a"]
     cnb.update(rootfsVersion=arm64["version"], rootfsUrl=arm64["url"],
                rootfsSha256=arm64["sha256"], rootfsSize=arm64["size"])
@@ -185,6 +228,22 @@ class _NoRedirect(HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _UploadStream:
+    """限制单次上传耗时，避免慢连接一直绕过 socket 超时。
+
+    Bounds an upload attempt even when a slow connection keeps the socket active.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.deadline = time.monotonic() + UPLOAD_ATTEMPT_SECONDS
+
+    def read(self, size=-1):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("CNB upload exceeded its time budget")
+        return self.stream.read(size)
 
 
 class CnbClient:
@@ -263,11 +322,11 @@ class CnbClient:
             try:
                 with path.open("rb") as stream:
                     # 签名地址自带授权，不能把 CNB_TOKEN 转发到对象存储。
-                    request = Request(upload_url, data=stream, method="PUT", headers={
+                    request = Request(upload_url, data=_UploadStream(stream), method="PUT", headers={
                         "Content-Type": "application/octet-stream",
                         "Content-Length": str(path.stat().st_size),
                     })
-                    with self.opener.open(request, timeout=900) as response:
+                    with self.opener.open(request, timeout=UPLOAD_SOCKET_SECONDS) as response:
                         response.read(1024)
                 self.request("POST", verify_url)
                 return
@@ -332,16 +391,10 @@ class CnbClient:
             if item["name"] != tag:
                 self.request("DELETE", f"{self.tags_base}/{quote(item['name'], safe='')}", missing_ok=True)
                 print(f"Removed obsolete CNB tag: {item['name']}")
-        apk_pattern = re.compile(r"AzurPilot-Android-(\d+\.\d+\.\d+)-.+\.apk")
         assets = release.get("assets") or []
-        versions = {match[1] for asset in assets
-                    if (match := apk_pattern.fullmatch(asset["name"]))}
-        retained_versions = set(sorted(versions, key=lambda value: tuple(map(int, value.split('.'))),
-                                       reverse=True)[:3])
-        retained_files = {path.name for path in output.iterdir()}
+        retained_files = retained_payload_names(assets, {path.name for path in output.iterdir()})
         for asset in assets:
-            match = apk_pattern.fullmatch(asset["name"])
-            if asset["name"] in retained_files or (match and match[1] in retained_versions):
+            if asset["name"] in retained_files:
                 continue
             self.request("DELETE", f"{self.base}/{quote(release['id'], safe='')}/assets/"
                          f"{quote(asset['id'], safe='')}", missing_ok=True)
@@ -372,22 +425,31 @@ class CnbClient:
             })
         release_id = release["id"]
         existing = {asset["name"]: asset for asset in (release.get("assets") or [])}
-        for path in sorted(output.iterdir(), key=lambda item: (item.name == "latest.json", item.name)):
-            if path.name == "latest.json":
-                self.verify(self.request("GET", f"{self.base}/{quote(release_id, safe='')}"),
-                            output, include_index=False)
+
+        def upload_if_changed(path):
             asset = existing.get(path.name)
             if (asset and asset.get("size") == path.stat().st_size
                     and (asset.get("hash_algo") or "").lower().replace("-", "") == "sha256"
                     and (asset.get("hash_value") or "").lower() == digest(path)):
-                continue
+                return
             print(f"Upload {path.name} ({path.stat().st_size} bytes)", flush=True)
             self.upload(release_id, path)
-        complete = self.request("GET", f"{self.base}/{quote(release_id, safe='')}")
+
+        # 独立附件并发上传，避免单个 GB 级安装包拖住所有附件；清单仍最后提交。
+        index = output / "latest.json"
+        assets = sorted((path for path in output.iterdir() if path != index),
+                        key=lambda path: path.stat().st_size, reverse=True)
+        with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+            for _ in pool.map(upload_if_changed, assets):
+                pass
+        release_url = f"{self.base}/{quote(release_id, safe='')}"
+        self.verify(self.request("GET", release_url), output, include_index=False)
+        upload_if_changed(index)
+        complete = self.request("GET", release_url)
         self.verify(complete, output)
-        self.request("PATCH", f"{self.base}/{quote(release_id, safe='')}",
+        self.request("PATCH", release_url,
                      {**metadata, "draft": False, "make_latest": "true"})
-        published = self.request("GET", f"{self.base}/{quote(release_id, safe='')}")
+        published = self.request("GET", release_url)
         self.verify(published, output)
         self.prune(published, output, tag)
 

@@ -690,6 +690,7 @@
     <string name="device_report_test_required">実際に動作を確認してから、使用結果を選んで送信してください。</string>
     <string name="ocr_title">OCR アクセラレーション</string>
     <string name="ocr_hardware_acceleration">ハードウェアアクセラレーションを使用</string>
+    <string name="ocr_retry_npu">NPU の無効化記録を消去して再試行</string>
     <string name="ocr_hardware_acceleration_hint">初期設定はオン。オフでは CPU を使用します。オンでは実行エラーや未対応の場合のみ CPU に切り替え、スコア差では切り替えません。</string>
     <string name="ocr_user_disabled">アクセラレーションはオフ、CPU を使用</string>
     <string name="ocr_score_difference">最大スコア差（参考値）</string>
@@ -710,6 +711,7 @@
     <string name="ocr_npu_verified">アクセラレーション呼び出し成功</string>
     <string name="ocr_npu_disabled">失敗のため CPU を使用</string>
     <string name="ocr_npu_partial">一部のモデルは CPU を使用</string>
+    <string name="ocr_npu_unsupported_soc">このチップの NPU は非対応のため、OCR には CPU を使用します</string>
     <string name="ocr_ap_runtime">AP 実行環境</string>
     <string name="ocr_running">実行中</string>
     <string name="ocr_not_running">未起動</string>
@@ -1039,4 +1041,21 @@
     <string name="ap_flow_sankey">資源の流れ</string>
     <string name="ap_flow_stock">在庫から補填</string>
     <string name="ap_flow_balance">期間内の余剰</string>
+    <string name="mirrorchyan_title">MirrorChyan 高速ダウンロード</string>
+    <string name="mirrorchyan_description">CDK を保存すると APK と Runtime のダウンロードが高速になります。MirrorChyan を利用できない場合は選択した配信元を使用します。</string>
+    <string name="mirrorchyan_enabled">高速化を有効にする</string>
+    <string name="mirrorchyan_cdk">MirrorChyan CDK</string>
+    <string name="mirrorchyan_remove">CDK を削除</string>
+    <string name="mirrorchyan_get_cdk">CDK を取得</string>
+    <string name="mirrorchyan_save_failed">保存できませんでした。再試行してください。</string>
+    <string name="mirrorchyan_used">前回のダウンロードには MirrorChyan を使用しました。</string>
+    <string name="mirrorchyan_not_synced">MirrorChyan での同期を待っています。選択した配信元を使用します。</string>
+    <string name="mirrorchyan_unavailable">MirrorChyan に対応するパッケージがありません。選択した配信元を使用します。</string>
+    <string name="mirrorchyan_failed">MirrorChyan からのダウンロードに失敗しました。選択した配信元を使用します。</string>
+    <string name="mirrorchyan_expired">CDK の有効期限が切れました。MirrorChyan で更新してください。</string>
+    <string name="mirrorchyan_invalid">CDK が無効です。確認して保存し直してください。</string>
+    <string name="mirrorchyan_quota">CDK の 1 日あたりのダウンロード上限に達しました。</string>
+    <string name="mirrorchyan_wrong_resource">この CDK は対象のパッケージに対応していません。</string>
+    <string name="mirrorchyan_blocked">CDK はブロックされています。MirrorChyan のサポートにお問い合わせください。</string>
+    <string name="mirrorchyan_test_key">テスト用 CDK ではダウンロードできません。通常の CDK を使用してください。</string>
 </resources>

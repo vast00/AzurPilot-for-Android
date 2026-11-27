@@ -61,6 +61,9 @@ fun OcrSettingsPage(
     }
     val status = state.status
     val models = status?.get("model_status")?.jsonArray?.map { it.jsonObject }.orEmpty()
+    val selectedSupportsNpu = models.any {
+        it.text("model_sha256") == state.selectedHash && it.flag("npu_supported")
+    }
     SettingsSubPage(
         titleRes = R.string.ocr_title,
         onBack = onBack,
@@ -78,6 +81,16 @@ fun OcrSettingsPage(
                 )
             }
             OcrHint(stringResource(R.string.ocr_hardware_acceleration_hint))
+            if (status.flag("npu_retry_available")) {
+                TextButton(
+                    onClick = viewModel::retryHardwareAcceleration,
+                    enabled = status.flag("hardware_acceleration_enabled") &&
+                        status.flag("npu_libraries_ready") && !state.testing &&
+                        !state.refreshing && !state.updating && selectedSupportsNpu,
+                ) {
+                    AppActionLabel(AppSymbol.Refresh, stringResource(R.string.ocr_retry_npu))
+                }
+            }
             if (state.updating) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         AppCard {
@@ -109,6 +122,7 @@ fun OcrSettingsPage(
                         "user_disabled" -> R.string.ocr_user_disabled
                         "disabled" -> R.string.ocr_npu_disabled
                         "partially_disabled" -> R.string.ocr_npu_partial
+                        "unsupported_soc" -> R.string.ocr_npu_unsupported_soc
                         "unavailable" -> R.string.ocr_unavailable
                         else -> R.string.ocr_npu_untested
                     }
@@ -263,6 +277,7 @@ fun OcrSettingsPage(
                         "detector",
                         "model_not_accelerated" -> R.string.ocr_cpu_detector
                         "dynamic_shape" -> R.string.ocr_cpu_shape
+                        "npu_unsupported_soc" -> R.string.ocr_npu_unsupported_soc
                         "npu_unavailable" -> R.string.ocr_cpu_unavailable
                         "npu_failed" -> R.string.ocr_cpu_failed
                         else -> null

@@ -5,6 +5,8 @@ import android.os.Build
 import android.system.Os
 import com.azurpilot.ghio.settings.AppSettingsManager
 import com.azurpilot.ghio.update.DownloadAborted
+import com.azurpilot.ghio.update.MirrorChyan
+import com.azurpilot.ghio.update.MirrorChyanResource
 import com.azurpilot.ghio.update.ReleaseDownloader
 import com.azurpilot.ghio.update.ReleaseUrls
 import com.azurpilot.ghio.update.sha256Hex
@@ -15,6 +17,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -26,6 +30,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
@@ -125,6 +136,7 @@ class RootfsProvisioner(
     private val app: Application,
     private val scope: CoroutineScope,
     private val settings: AppSettingsManager,
+    private val mirrorChyan: MirrorChyan,
 ) {
 
     private val _state = MutableStateFlow<ProvisionState>(ProvisionState.Checking)
@@ -144,6 +156,7 @@ class RootfsProvisioner(
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val abi = RuntimeArch.deviceAbi() ?: throw IOException("设备架构不受支持")
+                mirrorChyan.check(MirrorChyanResource.runtime(abi))
                 parseRuntime(fetchIndex(), abi)?.version
             }.onSuccess { version ->
                 val result = RuntimeUpdateCheck(
@@ -158,7 +171,7 @@ class RootfsProvisioner(
             }.onFailure { error ->
                 _updateCheck.value = RuntimeUpdateCheck(
                     checked = true, installedVersion = installedVersion(),
-                    deployedVersion = deployedVersion(), error = error.message ?: "检查失败",
+                    error = error.message ?: "检查失败",
                 )
             }
         }
@@ -202,7 +215,13 @@ class RootfsProvisioner(
      *
      * One Runtime entry in the release manifest.
      */
-    internal data class ReleaseRuntime(val version: String, val url: String, val sha256: String, val size: Long)
+    internal data class ReleaseRuntime(
+        val version: String,
+        val url: String,
+        val sha256: String,
+        val size: Long,
+        val mirrorResource: MirrorChyanResource,
+    )
 
     /**
      * 按 ABI 解析 Release 清单。新式清单是 `runtimes: { <abi>: {version,url,sha256,size} }`；
@@ -230,7 +249,7 @@ class RootfsProvisioner(
             require(ReleaseUrls.isReleaseUrl(url)) { "运行时下载地址无效" }
             require(sha.matches(SHA256)) { "运行时校验值无效" }
             require(size > 0) { "运行时大小无效" }
-            return ReleaseRuntime(version, url, sha, size)
+            return ReleaseRuntime(version, url, sha, size, MirrorChyanResource.runtime(abi))
         }
         if (abi != RuntimeArch.ARM64 || !info.has("rootfsVersion")) return null
         val version = info.getString("rootfsVersion")
@@ -241,7 +260,7 @@ class RootfsProvisioner(
         require(sha.matches(SHA256)) { "运行时校验值无效" }
         val size = info.getLong("rootfsSize")
         require(size > 0) { "运行时大小无效" }
-        return ReleaseRuntime(version, url, sha, size)
+        return ReleaseRuntime(version, url, sha, size, MirrorChyanResource.RUNTIME_ARM64)
     }
 
     /**
@@ -268,7 +287,7 @@ class RootfsProvisioner(
                 Timber.w(error, "rootfs update failed")
                 _updateCheck.value = _updateCheck.value.copy(error = error.message ?: "更新失败")
             } finally {
-                tmpDir.deleteRecursively()
+                discardStaging()
                 _state.value = ProvisionState.Ready
                 running.set(false)
             }
@@ -303,6 +322,8 @@ class RootfsProvisioner(
 
     private val rootDir: File get() = File(app.filesDir, "rootfs")
     private val tmpDir: File get() = File(app.filesDir, "rootfs.tmp")
+    private val previousDir: File get() = File(app.filesDir, "rootfs.previous")
+    private val cleanupMutex = Mutex()
 
     /** 已装版本标记文件 / The installed-version marker file. */
     private val markerFile: File get() = File(rootDir, MARKER_NAME)
@@ -344,7 +365,7 @@ class RootfsProvisioner(
         } ?: deployed
     }
 
-    /** 已部署镜像的原始版本（.provisioned），热更不改它；在 IO 线程读取。 / The deployed image version; IO thread. */
+    /** 读取整包部署记录，热更不会修改此值。 / Reads the package version recorded at deployment, before any hot updates. */
     internal fun deployedVersion(): String? =
         runCatching { markerFile.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
 
@@ -355,9 +376,7 @@ class RootfsProvisioner(
      * the queried release version and errors.
      */
     internal fun refreshSourceUpdateCheck() {
-        _updateCheck.update {
-            it.copy(installedVersion = installedVersion(), deployedVersion = deployedVersion())
-        }
+        _updateCheck.update { it.copy(installedVersion = installedVersion(), deployedVersion = deployedVersion()) }
     }
 
     /**
@@ -386,10 +405,10 @@ class RootfsProvisioner(
     private suspend fun run(installIfMissing: Boolean) = withContext(Dispatchers.IO) {
         _state.value = ProvisionState.Checking
         try {
-            val previous = File(app.filesDir, "rootfs.previous")
-            if (!rootDir.exists() && previous.exists()) {
-                check(previous.renameTo(rootDir)) { "cannot restore previous rootfs" }
+            if (!rootDir.exists() && previousDir.exists()) {
+                check(previousDir.renameTo(rootDir)) { "cannot restore previous rootfs: $previousDir" }
             }
+            retryRetiredCleanup()
             if (!isInstalled()) {
                 if (!installIfMissing) {
                     _state.value = ProvisionState.NotInstalled
@@ -413,7 +432,7 @@ class RootfsProvisioner(
             _state.value = ProvisionState.Ready
         } catch (e: Exception) {
             Timber.e(e, "rootfs provision failed")
-            tmpDir.deleteRecursively()
+            discardStaging()
             _state.value = ProvisionState.Failed(e.message ?: e.javaClass.simpleName)
         } finally {
             running.set(false)
@@ -516,6 +535,7 @@ class RootfsProvisioner(
         val runtime = parseRuntime(info, abi)
             ?: throw IOException("发布渠道暂无 $abi 的 Runtime")
         if (isInstalled() && !runtimeUpdateNeeded(installedVersion(), runtime.version, deployedVersion())) return false
+        prepareUpdate()
         checkDisk()
         val archive = File(app.filesDir, "rootfs-update.tar.xz")
         try {
@@ -532,7 +552,6 @@ class RootfsProvisioner(
                     _state.value = ProvisionState.Downloading(0, runtime.size)
                 }
             }
-            check(sha256Hex(archive) == runtime.sha256) { "rootfs 下载校验失败" }
             extract({ archive.inputStream() }, runtime.size, runtime.version)
             Timber.i("rootfs installed from release: ${runtime.version}")
         } finally { archive.delete() }
@@ -540,11 +559,10 @@ class RootfsProvisioner(
     }
 
     /**
-     * 分段下载并自动回退，进度直推状态机；SHA-256 由调用方在完成后统一校验。
-     * 在 IO 调度器上执行。
+     * 下载并校验完整 Runtime，进度直推状态机。在 IO 调度器上执行。
      *
-     * Segmented download with automatic fallback and progress pushed straight into the state
-     * machine; the caller verifies SHA-256 after completion. Runs on the IO dispatcher.
+     * Downloads and verifies the whole Runtime, pushing progress to the state machine.
+     * Runs on the IO dispatcher.
      *
      * @throws DownloadAborted 下载途中换了源 / when the mirror source switches
      *   mid-download
@@ -555,19 +573,27 @@ class RootfsProvisioner(
         target: File,
         onProgress: ((done: Long, total: Long) -> Unit)? = null,
     ) {
-        val downloadUrl = ReleaseUrls.selected(runtime.url, prefix)
-        ReleaseDownloader.download(
-            url = downloadUrl,
-            target = target,
-            shouldAbort = { sourceSwitched(prefix) },
-            totalBytes = runtime.size,
-        ) { done, total ->
+        val progress: (Long, Long) -> Unit = { done, total ->
             if (onProgress != null) {
                 onProgress(done, total)
             } else if (total > 0) {
                 _state.value = ProvisionState.Downloading(done, total)
             }
         }
+        val abort = { sourceSwitched(prefix) }
+        if (mirrorChyan.download(
+                runtime.mirrorResource, runtime.version, runtime.size, runtime.sha256, target,
+                shouldAbort = abort, onProgress = progress,
+            )
+        ) return
+        ReleaseDownloader.download(
+            url = ReleaseUrls.selected(runtime.url, prefix),
+            target = target,
+            shouldAbort = abort,
+            totalBytes = runtime.size,
+            onProgress = progress,
+        )
+        check(sha256Hex(target).equals(runtime.sha256, ignoreCase = true)) { "rootfs 下载校验失败" }
     }
 
     /**
@@ -618,7 +644,7 @@ class RootfsProvisioner(
         expectedVersion: String,
         onProgress: ((read: Long, total: Long) -> Unit)? = null,
     ) {
-        tmpDir.deleteRecursively()
+        discardStaging()
         check(tmpDir.mkdirs()) { "cannot create $tmpDir" }
 
         val counting = CountingInputStream(openArchive().buffered(BUFFER_SIZE)) { read ->
@@ -698,45 +724,126 @@ class RootfsProvisioner(
      */
     internal fun commitStaging() {
         syncUserDataToStaging()
-        val previous = File(app.filesDir, "rootfs.previous")
-        previous.deleteRecursively()
+        prepareUpdate()
         val hadRoot = rootDir.exists()
-        if (hadRoot) check(rootDir.renameTo(previous)) { "cannot preserve previous rootfs" }
+        if (hadRoot && !rootDir.renameTo(previousDir)) {
+            throw IOException("无法备份运行时目录：$rootDir → $previousDir")
+        }
         if (!tmpDir.renameTo(rootDir)) {
-            if (hadRoot) previous.renameTo(rootDir)
+            if (hadRoot && !previousDir.renameTo(rootDir)) {
+                throw IOException("无法恢复上一个运行时目录：$previousDir → $rootDir")
+            }
             throw IOException("rename $tmpDir -> $rootDir failed")
         }
     }
 
     /**
-     * 回滚暂存：删除损坏的 `rootfs`（如有），将 `rootfs.previous` 换回 `rootfs`。
+     * 回滚暂存：先挪开失败的 `rootfs`，再将 `rootfs.previous` 换回 `rootfs`。
      *
-     * 供 [RuntimeAutoUpdater] 健康检查失败时恢复旧版。无 previous 时静默跳过。
+     * 供 [RuntimeAutoUpdater] 健康检查失败时恢复旧版；缺少备份时报告失败。
      *
-     * Rolls the staging back: deletes the broken `rootfs` (if present) and
+     * Rolls the staging back: moves the failed `rootfs` aside (if present) and
      * renames `rootfs.previous` back to `rootfs`.
      *
-     * Used by [RuntimeAutoUpdater] when the health check fails. Silently skips
-     * when no previous exists.
+     * Used by [RuntimeAutoUpdater] when the health check fails; reports a missing backup.
      */
     internal fun rollbackStaging() {
-        val previous = File(app.filesDir, "rootfs.previous")
-        if (!previous.exists()) return
-        rootDir.deleteRecursively()
-        check(previous.renameTo(rootDir)) { "rollback rename failed" }
+        check(previousDir.exists()) { "找不到用于回滚的运行时目录：$previousDir" }
+        val hadRoot = rootDir.exists()
+        if (hadRoot) check(rootDir.renameTo(tmpDir)) { "无法移走启动失败的运行时目录：$rootDir" }
+        if (!previousDir.renameTo(rootDir)) {
+            if (hadRoot && !tmpDir.renameTo(rootDir)) Timber.e("Failed to restore %s from %s", rootDir, tmpDir)
+            throw IOException("无法回滚运行时目录：$previousDir → $rootDir")
+        }
+        retireBackup(tmpDir)
     }
 
     /**
-     * 删除旧版备份 `rootfs.previous`。
+     * 在 IO 线程腾出备份路径，避免旧目录权限问题到下载结束后才暴露。
      *
-     * 供 [RuntimeAutoUpdater] 健康检查通过后清理。
+     * Clears the backup slot on IO before downloading, when a live tree exists.
+     */
+    internal fun prepareUpdate() {
+        if (rootDir.exists() && !retireBackup(previousDir)) {
+            throw IOException("无法移走上一次更新的备份目录：$previousDir")
+        }
+    }
+
+    /**
+     * 更新持锁方通过健康检查后移走旧备份，后台回收内容。
      *
-     * Deletes the old-version backup `rootfs.previous`.
-     *
-     * Used by [RuntimeAutoUpdater] after the health check passes.
+     * Retires the backup after a successful health check while holding the pipeline lock.
      */
     internal fun cleanupPrevious() {
-        File(app.filesDir, "rootfs.previous").deleteRecursively()
+        retireBackup(previousDir)
+    }
+
+    /**
+     * 普通启动通过健康检查后回收旧备份。自动更新持锁期间由更新器负责。
+     *
+     * Retires the backup after a normal healthy startup. The updater owns cleanup while locked.
+     */
+    internal fun cleanupPreviousAfterSessionStart() {
+        if (!tryBeginPipeline()) return
+        try {
+            cleanupPrevious()
+        } finally {
+            endPipeline()
+        }
+    }
+
+    /** 同步清理未提交的暂存树。 / Synchronously removes an uncommitted staging tree. */
+    internal fun discardStaging() {
+        deleteTree(tmpDir)
+    }
+
+    private fun retireBackup(directory: File): Boolean {
+        if (!Files.exists(directory.toPath(), NOFOLLOW_LINKS)) return true
+        // 换名只需要父目录权限，PRoot 遗留的受限子目录不会占住备份路径。
+        val retired = File(app.filesDir, "$RETIRED_PREFIX${UUID.randomUUID()}")
+        if (!directory.renameTo(retired)) {
+            Timber.w("Cannot retire runtime directory %s", directory)
+            return false
+        }
+        scope.launch(Dispatchers.IO) { cleanupMutex.withLock { deleteTree(retired) } }
+        return true
+    }
+
+    private fun retryRetiredCleanup() {
+        scope.launch(Dispatchers.IO) {
+            cleanupMutex.withLock {
+                app.filesDir.listFiles { _, name -> name.startsWith(RETIRED_PREFIX) }
+                    ?.forEach(::deleteTree)
+            }
+        }
+    }
+
+    private fun deleteTree(directory: File) {
+        val path = directory.toPath()
+        if (!Files.exists(path, NOFOLLOW_LINKS)) return
+        var firstError: IOException? = null
+        // 镜像内有指向宿主路径的链接。只删链接本身，并尽量清理其余可写目录。
+        try {
+            Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult = remove(file)
+
+                override fun postVisitDirectory(dir: Path, error: IOException?): FileVisitResult = remove(dir)
+
+                override fun visitFileFailed(file: Path, error: IOException): FileVisitResult = remove(file)
+
+                private fun remove(file: Path): FileVisitResult {
+                    try {
+                        Files.deleteIfExists(file)
+                    } catch (error: IOException) {
+                        if (firstError == null) firstError = error
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            })
+        } catch (error: IOException) {
+            if (firstError == null) firstError = error
+        }
+        firstError?.let { Timber.w(it, "Runtime directory cleanup incomplete: %s", directory) }
     }
 
     /**
@@ -838,6 +945,7 @@ class RootfsProvisioner(
     }
 
     private companion object {
+        const val RETIRED_PREFIX = "rootfs.previous.stale-"
         /** APK 内置包路径 / The bundled in-APK archive path. */
         const val ASSET_ARCHIVE = "rootfs/rootfs.tar.xz"
 

@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Barrier, Lock
 import unittest
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
@@ -30,6 +31,7 @@ class FakeApi:
         self.files = {}
         self.confirmed = set()
         self.tickets = {}
+        self.ticket_lock = Lock()
         self.fail_upload = False
         self.corrupt_remote = False
         self.existing = None
@@ -72,8 +74,9 @@ class FakeApi:
             body = json.loads(request.data)
             assert body["overwrite"] is True and body["ttl"] == 0
             filename = body["asset_name"]
-            ticket = f"ticket-{len(self.tickets)}"
-            self.tickets[ticket] = filename
+            with self.ticket_lock:
+                ticket = f"ticket-{len(self.tickets)}"
+                self.tickets[ticket] = filename
             result = {"upload_url": f"https://storage.example/{filename}",
                       "verify_url": (f"/{self.confirmation_repo}/-/releases/release-1/"
                                      f"asset-upload-confirmation/{ticket}/asset")}
@@ -155,6 +158,18 @@ class CnbReleaseTest(unittest.TestCase):
 
     def write_manifest(self):
         (self.source / "latest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+
+    def name_payloads_by_checksum(self):
+        """模拟带哈希附件的 GitHub 发布。 / Simulates hash-named GitHub release assets."""
+        for index, (entry, name) in enumerate(cnb.asset_entries(self.manifest)):
+            suffix = ".apk" if name.endswith(".apk") else ".tar.xz"
+            immutable = f"{name.removesuffix(suffix)}-{entry['sha256'][:16]}{suffix}"
+            (self.source / name).rename(self.source / immutable)
+            if index == 0:
+                self.manifest["apkUrl"] = self.base + immutable
+            else:
+                entry["url"] = self.base + immutable
+        self.write_manifest()
 
     def prepare(self):
         return cnb.prepare(self.source, self.output, self.repo, "azurpilot-android-latest",
@@ -280,6 +295,38 @@ class CnbReleaseTest(unittest.TestCase):
         self.assertEqual(api.confirmed, {path.name for path in self.output.iterdir()})
         self.assertEqual(api.files["latest.json"], (self.output / "latest.json").read_bytes())
 
+    def test_large_assets_upload_in_parallel_before_index(self):
+        mirror = self.prepare()
+        api = FakeApi()
+        paths = sorted(self.output.iterdir(), key=lambda path: path.stat().st_size, reverse=True)
+        parallel = {path.name for path in [path for path in paths if path.name != "latest.json"][:2]}
+        barrier = Barrier(2)
+        original_open = api.open
+
+        def open_request(request, timeout):
+            if request.get_method() == "PUT":
+                name = request.full_url.rsplit("/", 1)[-1]
+                if name in parallel:
+                    barrier.wait(timeout=5)
+                if name == "latest.json":
+                    self.assertEqual(api.confirmed, {path.name for path in paths} - {name})
+            return original_open(request, timeout)
+
+        with patch.object(api, "open", side_effect=open_request):
+            cnb.CnbClient("test-access-token", cnb.CNB_REPOSITORY, api).publish(
+                self.output, mirror, self.tag)
+        self.assertIn("latest.json", api.confirmed)
+
+    def test_expired_transfer_retries_without_publishing_it(self):
+        api = FakeApi()
+        path = self.source / "latest.json"
+        client = cnb.CnbClient("test-access-token", cnb.CNB_REPOSITORY, api)
+        with patch.object(cnb, "UPLOAD_ATTEMPT_SECONDS", 0), patch.object(cnb.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "failed after 3 attempts"):
+                client.upload("release-1", path)
+        self.assertEqual(len(api.tickets), 3)
+        self.assertFalse(api.confirmed)
+
     def test_failed_upload_or_remote_checksum_leaves_a_draft(self):
         mirror = self.prepare()
         for failure in ("upload", "checksum"):
@@ -325,6 +372,51 @@ class CnbReleaseTest(unittest.TestCase):
         self.assertEqual(uploads, ["AzurPilot-Android-1.3.0-update.apk", "latest.json"])
         self.assertEqual(api.existing["id"], "release-1")
         self.assertEqual(api.files["latest.json"], (self.output / "latest.json").read_bytes())
+
+    def test_interrupted_publish_keeps_the_previous_index_and_its_payloads(self):
+        old_payloads = {name: (self.source / name).read_bytes()
+                        for _, name in cnb.asset_entries(self.manifest)}
+        old_index = (self.source / "latest.json").read_bytes()
+        self.name_payloads_by_checksum()
+        mirror = self.prepare()
+        api = FakeApi()
+        api.files = {**old_payloads, "latest.json": old_index}
+        api.confirmed = set(api.files)
+        api.existing = {"id": "release-1", "tag_name": self.tag, "draft": False}
+        original_open = api.open
+
+        def interrupted(request, timeout):
+            if request.get_method() == "PUT" and "/rootfs-x86_64-" in request.full_url:
+                raise URLError("upload interrupted")
+            return original_open(request, timeout)
+
+        client = cnb.CnbClient("test-access-token", cnb.CNB_REPOSITORY, api)
+        with patch.object(api, "open", side_effect=interrupted), patch.object(cnb.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "CNB upload failed"):
+                client.publish(self.output, mirror, self.tag)
+        self.assertEqual(api.files["latest.json"], old_index)
+        self.assertEqual({name: api.files[name] for name in old_payloads}, old_payloads)
+        for (entry, name), (_, cnb_name) in zip(cnb.asset_entries(self.manifest), cnb.asset_entries(mirror)):
+            self.assertEqual(name, cnb_name)
+            self.assertIn(entry["sha256"][:16], name)
+        client.publish(self.output, mirror, self.tag)
+        self.assertEqual(api.files["latest.json"], (self.output / "latest.json").read_bytes())
+
+    def test_checksum_named_asset_must_match_the_manifest(self):
+        self.name_payloads_by_checksum()
+        entry = self.manifest["runtimes"]["arm64-v8a"]
+        entry["url"] = entry["url"].replace(entry["sha256"][:16], "0" * 16)
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "Unexpected GitHub asset URL"):
+            self.prepare()
+
+    def test_retention_keeps_current_and_recent_payloads_per_kind(self):
+        runtimes = [f"rootfs-arm64-v8a-{i:016x}.tar.xz" for i in range(4)]
+        apks = [f"AzurPilot-Android-1.3.0-arm64-v8a-update-{i:016x}.apk" for i in range(4)]
+        assets = [{"name": name, "created_at": f"2026-11-{i + 1:02d}T00:00:00Z"}
+                  for names in (runtimes, apks) for i, name in enumerate(names)]
+        keep = cnb.retained_payload_names(assets, {runtimes[0], apks[3]})
+        self.assertEqual(keep, {runtimes[0], *runtimes[2:], *apks[1:]})
 
     def test_cleanup_removes_other_releases_tags_and_preserves_three_apk_versions(self):
         mirror = self.prepare()

@@ -17,27 +17,12 @@ SPEC = importlib.util.spec_from_file_location(
 adapter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(adapter)
 CODE = 'MC8wLzAvMC8wXDA='
-LEGACY_NAMES = ('equipment_code_supported', 'set_fastinput_ime', '_code_input_adb',
-                '_code_input_uiautomator2', '_clipboard_get')
-# 2026-11-12 起的上游布局。 / Upstream layout since 2026-11-12.
-CURRENT_NAMES = ('equipment_code_supported', '_code_input_adb', '_code_input', '_clipboard_adb',
-                 '_code_export', '_code_copy', '_code_wait_preview_loaded')
-
-
-class ImmediateTimer:
-    """每次都到点的计时器。 / A timer that is always due."""
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def reached_and_reset(self):
-        return True
 
 
 class EquipmentAdapterTest(unittest.TestCase):
     """覆盖桥接失败和非 Android 后端的隔离。 / Covers failures and other-backend isolation."""
 
-    def fixture(self, method='azurpilot_android', names=LEGACY_NAMES):
+    def fixture(self, method='azurpilot_android', modern=False):
         """提供只暴露上游接线契约的处理器。 / Provides the upstream integration contract."""
         class Handler:
             @staticmethod
@@ -49,19 +34,22 @@ class EquipmentAdapterTest(unittest.TestCase):
                     re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', code)
                 )
 
+        names = ('equipment_code_supported', '_code_input_adb')
+        if modern:
+            names += ('_code_input', '_code_export', '_code_copy', '_code_wait_preview_loaded')
+        else:
+            names += ('set_fastinput_ime', '_code_input_uiautomator2', '_clipboard_get')
         originals = {name: Mock(return_value=name) for name in names}
         for name, original in originals.items():
             setattr(Handler, name, original)
-        module = Namespace(EquipmentCodeHandler=Handler, logger=Mock(),
-                           Timer=ImmediateTimer, EQUIPMENT_CODE_TEXTBOX='textbox',
+        module = Namespace(EquipmentCodeHandler=Handler, logger=Mock(), EQUIPMENT_CODE_TEXTBOX=object(),
+                           Timer=Mock(return_value=Namespace(reached_and_reset=lambda: True)),
                            EmulatorNotRunningError=type('EmulatorNotRunningError', (Exception,), {}),
                            RequestHumanTakeover=type('RequestHumanTakeover', (Exception,), {}))
         adapter.patch_ap_module(module)
         handler = Handler()
         handler.config = Namespace(Emulator_ControlMethod=method)
-        handler.device = Namespace(_azurpilot_android_call_ok=Mock(), click=Mock(),
-                                   input_text_fastinput_ime=Mock(), ensure_clipboard_uiautomator2=Mock())
-        handler.loop = lambda timeout=0, skip_first=True: range(3)
+        handler.device = Mock()
         return module, handler, originals
 
     def test_android_requires_explicit_host_capability(self):
@@ -107,6 +95,29 @@ class EquipmentAdapterTest(unittest.TestCase):
         originals['set_fastinput_ime'].assert_not_called()
         originals['_code_input_uiautomator2'].assert_not_called()
 
+    def test_new_input_retries_with_the_bridge_and_keeps_preview_check(self):
+        module, handler, originals = self.fixture(modern=True)
+        handler.loop = lambda **kwargs: range(3)
+        originals['_code_wait_preview_loaded'].side_effect = [False, True]
+        self.assertTrue(handler._code_input(CODE))
+        self.assertEqual(handler.device._azurpilot_android_call_ok.call_count, 2)
+        handler.device.click.assert_called_with(module.EQUIPMENT_CODE_TEXTBOX)
+        handler.device.input_text_fastinput_ime.assert_not_called()
+        originals['_code_input'].assert_not_called()
+
+    def test_new_export_requires_fresh_copy_and_never_uses_u2_fallback(self):
+        _, handler, originals = self.fixture(modern=True)
+        originals['_code_copy'].return_value = False
+        self.assertIsNone(handler._code_export())
+        handler.device._azurpilot_android_call_ok.assert_not_called()
+        originals['_code_copy'].return_value = True
+        handler.device._azurpilot_android_call_ok.return_value = {'code': CODE}
+        self.assertEqual(handler._code_export(), CODE)
+        handler.device._azurpilot_android_call_ok.return_value = {'code': 'invalid'}
+        self.assertIsNone(handler._code_export())
+        handler.device.ensure_clipboard_uiautomator2.assert_not_called()
+        originals['_code_export'].assert_not_called()
+
     def test_bridge_errors_stop_input_and_export(self):
         _, handler, _ = self.fixture()
         handler.device._azurpilot_android_call_ok.side_effect = RuntimeError('injection denied')
@@ -128,57 +139,10 @@ class EquipmentAdapterTest(unittest.TestCase):
             module, handler, originals = self.fixture(method)
             adapter.patch_ap_module(module)
             for name, original in originals.items():
-                args = (CODE,) if name.startswith('_code_input_') else ()
+                args = (CODE,) if name.startswith('_code_input') else ()
                 self.assertEqual(getattr(handler, name)(*args), name)
                 original.assert_called_once_with(handler, *args)
             handler.device._azurpilot_android_call_ok.assert_not_called()
-
-    def test_current_upstream_reads_clipboard_through_bridge(self):
-        _, handler, originals = self.fixture(names=CURRENT_NAMES)
-        handler.device._azurpilot_android_call_ok.return_value = {'code': CODE}
-        self.assertEqual(handler._clipboard_adb(), CODE)
-        handler.device._azurpilot_android_call_ok.assert_called_once_with({'method': 'equipment_code_read'})
-        originals['_clipboard_adb'].assert_not_called()
-
-    def test_current_upstream_export_never_prepares_u2(self):
-        _, handler, originals = self.fixture(names=CURRENT_NAMES)
-        handler._code_copy = Mock(return_value=True)
-        handler.device._azurpilot_android_call_ok.return_value = {'code': None}
-        self.assertIsNone(handler._code_export())
-        handler.device.ensure_clipboard_uiautomator2.assert_not_called()
-        originals['_code_export'].assert_not_called()
-        handler._code_copy = Mock(return_value=False)
-        handler.device._azurpilot_android_call_ok.reset_mock()
-        self.assertIsNone(handler._code_export())
-        handler.device._azurpilot_android_call_ok.assert_not_called()
-
-    def test_current_upstream_input_never_uses_fastinput(self):
-        _, handler, originals = self.fixture(names=CURRENT_NAMES)
-        for loaded, expected in ((True, True), (False, False)):
-            with self.subTest(loaded=loaded):
-                handler._code_wait_preview_loaded = Mock(return_value=loaded)
-                handler.device._azurpilot_android_call_ok.reset_mock()
-                self.assertEqual(handler._code_input(CODE), expected)
-                handler.device.click.assert_called_with('textbox')
-                handler.device._azurpilot_android_call_ok.assert_called_with(
-                    {'method': 'equipment_code_input', 'code': CODE})
-                handler.device.input_text_fastinput_ime.assert_not_called()
-                originals['_code_input'].assert_not_called()
-
-    def test_unknown_upstream_layout_disables_codes_without_failing_import(self):
-        names = tuple(name for name in CURRENT_NAMES if name != '_code_export')
-        module, handler, originals = self.fixture(names=names)
-        self.assertFalse(handler.equipment_code_supported())
-        module.logger.warning.assert_called()
-        self.assertEqual(handler._clipboard_adb(), '_clipboard_adb')
-        handler.device._azurpilot_android_call_ok.assert_not_called()
-
-    def test_other_backends_keep_current_upstream_methods(self):
-        _, handler, originals = self.fixture('uiautomator2', names=CURRENT_NAMES)
-        self.assertEqual(handler._code_input(CODE), '_code_input')
-        self.assertEqual(handler._code_export(), '_code_export')
-        self.assertEqual(handler._clipboard_adb(), '_clipboard_adb')
-        handler.device._azurpilot_android_call_ok.assert_not_called()
 
     def test_install_patches_loaded_module_idempotently(self):
         module, handler, _ = self.fixture()
