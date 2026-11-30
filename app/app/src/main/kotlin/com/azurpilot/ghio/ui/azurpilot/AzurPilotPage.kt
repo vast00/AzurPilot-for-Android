@@ -365,6 +365,7 @@ private fun AzurPilotContent(
                                 onOpenConfig = { section = AzurPilotSection.Config },
                                 onOpenLogs = { section = AzurPilotSection.Logs },
                                 onOpenStats = { section = AzurPilotSection.Statistics },
+                                onOpenTask = { task -> onNavigate(AppRoute.Task(task)) },
                             )
                         AzurPilotSection.Config ->
                             ConfigSection(

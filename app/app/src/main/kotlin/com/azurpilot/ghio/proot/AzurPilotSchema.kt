@@ -137,6 +137,17 @@ class AzurPilotSchema(
     /** 工具页里的任务集合 / The set of tasks living on tool pages. */
     val toolTasks: Set<String> = menu.filter { it.isTool }.flatMapTo(LinkedHashSet()) { it.tasks }
 
+    /** 菜单里出现过的任务，即有配置页的任务 / Tasks listed in the menu, i.e. those with a config page. */
+    private val menuTasks: Set<String> = menu.flatMapTo(HashSet()) { it.tasks }
+
+    /**
+     * 任务计划里的任务能否直接打开配置页；不在菜单里的任务没有页面，配置目录也找不到它。
+     *
+     * Whether a task-plan entry can open a config page; tasks outside the menu have none and
+     * the config catalog cannot reach them either.
+     */
+    fun hasTaskPage(task: String): Boolean = task in menuTasks
+
     /** 一个任务的分组树；未知任务给空 Map / A task's group tree; empty map for unknown tasks. */
     fun groupsOf(task: String): Map<String, Map<String, AzurPilotField>> = args[task].orEmpty()
 

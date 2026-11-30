@@ -123,6 +123,7 @@ fun HangarScreen(
     onOpenScreenSettings: () -> Unit = onOpenSettings,
     onSettingsAnchorChanged: (Offset) -> Unit = {},
     onOpenTasks: () -> Unit = {},
+    onOpenTask: (String) -> Unit = {},
     onOpenRemote: () -> Unit = {},
     onDownloadRuntime: () -> Unit = {},
     hostState: HostState = koinInject(),
@@ -290,7 +291,7 @@ fun HangarScreen(
             }
 
             key(sourceId, selectedInstance) {
-                HomeTasks(overview = activeOverview, schema = schema)
+                HomeTasks(overview = activeOverview, schema = schema, onOpenTask = onOpenTask)
             }
 
             if (provisionState !is ProvisionState.Ready) {
@@ -718,11 +719,17 @@ private fun HomeAttention(onOpenSettings: () -> Unit) {
     }
 }
 
-/** 最近三项保持主页简洁，按需展开 WS 返回的完整计划。 / Keeps home concise with three tasks, expanding the WebSocket plan on demand. */
+/**
+ * 最近三项保持主页简洁，按需展开 WS 返回的完整计划；点任务直接进入它的配置页。
+ *
+ * Keeps home concise with three tasks, expanding the WebSocket plan on demand; tapping a task
+ * opens its config page.
+ */
 @Composable
 private fun HomeTasks(
     overview: AzurPilotOverview?,
     schema: AzurPilotSchema?,
+    onOpenTask: (String) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val tasks = overview?.tasks.orEmpty()
@@ -753,7 +760,7 @@ private fun HomeTasks(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                else -> AzurPilotTaskPlan(if (expanded) tasks else tasks.take(3), schema)
+                else -> AzurPilotTaskPlan(if (expanded) tasks else tasks.take(3), schema, onOpenTask)
             }
         }
     }

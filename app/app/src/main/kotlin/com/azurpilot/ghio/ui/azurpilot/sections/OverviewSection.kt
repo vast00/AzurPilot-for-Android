@@ -66,6 +66,7 @@ import com.azurpilot.ghio.ui.ksu.AppFilterChip
  * The Overview section: scheduler status, resources, the live preview, and the task plan.
  *
  * @param repository 网关仓库 / the gateway repository
+ * @param onOpenTask 从任务计划直接打开某任务的配置页 / opens one task's config page from the task plan
  */
 @Composable
 fun OverviewSection(
@@ -73,6 +74,7 @@ fun OverviewSection(
     onOpenConfig: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenStats: () -> Unit,
+    onOpenTask: (String) -> Unit = {},
 ) {
     val overview by repository.overview.collectAsStateWithLifecycle()
     val selected by repository.selectedInstance.collectAsStateWithLifecycle()
@@ -161,7 +163,7 @@ fun OverviewSection(
             when {
                 data == null -> ApEmptyState(Icons.Filled.Schedule, stringResource(R.string.ap_waiting_data))
                 data.tasks.isEmpty() -> ApEmptyState(Icons.Filled.Schedule, stringResource(R.string.home_tasks_empty))
-                else -> AzurPilotTaskPlan(data.tasks, schema)
+                else -> AzurPilotTaskPlan(data.tasks, schema, onOpenTask)
             }
         }
     }

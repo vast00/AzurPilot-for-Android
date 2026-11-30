@@ -731,6 +731,7 @@ fun AppRoot(
                                                 onOpenScreenSettings = { navigator.push(AppRoute.VirtualDisplay) },
                                                 onSettingsAnchorChanged = { settingsAnchor = it },
                                                 onOpenTasks = { goToPage(TopDestination.AzurPilot.ordinal) },
+                                                onOpenTask = { task -> navigator.push(AppRoute.Task(task)) },
                                                 onOpenRemote = ::openRemote,
                                                 provisionState = provisionState,
                                                 onDownloadRuntime = {
