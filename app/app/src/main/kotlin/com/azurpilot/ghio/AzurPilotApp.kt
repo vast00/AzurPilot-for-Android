@@ -176,6 +176,9 @@ class AzurPilotApp : Application() {
         // 金标联盟「公平运行内存」适配：HyperOS 等系统内存超限预警/查杀的协议应答，
         // 无权限无副作用，非该机制系统上收不到广播，常开（见 FairMemoryAdaptation）
         FairMemoryAdaptation(this).start()
+        // 进程被系统杀掉后重建时，按上个进程的意图恢复 Runtime（见 RuntimeRestorer）。
+        // Restores the Runtime as the previous process intended after a system kill (see RuntimeRestorer).
+        koin.get<com.azurpilot.ghio.proot.RuntimeRestorer>().restoreIfNeeded()
     }
 
     /**

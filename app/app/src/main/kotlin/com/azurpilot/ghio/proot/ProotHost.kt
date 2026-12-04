@@ -1,6 +1,7 @@
 package com.azurpilot.ghio.proot
 
 import android.app.Application
+import android.content.Context
 import android.os.Build
 import com.azurpilot.ghio.AppDispatchers
 import com.azurpilot.ghio.constant.AppPaths
@@ -86,9 +87,26 @@ class ProotHost(
     /** 「要求会话运行」的意图位；stop() 撤掉后 supervisor 不再重拉 / The "session wanted" intent flag; once stop() clears it the supervisor respawns no more. */
     @Volatile
     private var wantRunning = false
+        set(value) {
+            field = value
+            // 落盘一份，进程被系统杀后重建时据此恢复会话。
+            // Persisted so a session can be restored when the system recreates the killed process.
+            runCatching { prefs.edit().putBoolean(KEY_WANT_RUNNING, value).apply() }
+                .onFailure { Timber.w(it, "Could not persist the runtime start intent") }
+        }
+
+    private val prefs by lazy { app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
     /** 是否处于「要求运行」状态 / Whether a running session has been requested. */
     val startRequested: Boolean get() = wantRunning
+
+    /**
+     * 上个进程结束时会话是否仍被要求运行；进程被系统杀掉后用它决定是否恢复。
+     *
+     * Whether the previous process still wanted the session when it ended; decides restoration
+     * after the system kills the process.
+     */
+    val restoreRequested: Boolean get() = prefs.getBoolean(KEY_WANT_RUNNING, false)
 
     private val rootfsDir: File get() = File(app.filesDir, "rootfs")
     private val installDir: File get() = File(rootfsDir, "opt/azurpilot")
@@ -1084,6 +1102,9 @@ class ProotHost(
     }
 
     companion object {
+        private const val PREFS_NAME = "proot_host"
+        private const val KEY_WANT_RUNNING = "want_running"
+
         /**
          * 出厂默认网关端口；会话启动后使用 [RuntimeConnection] 中从 deploy.yaml 读取的端口。
          *
