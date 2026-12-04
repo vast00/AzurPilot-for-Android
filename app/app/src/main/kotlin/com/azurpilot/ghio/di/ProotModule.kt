@@ -23,7 +23,7 @@ val prootModule = module {
     single { ProotHost(androidApplication(), get(named<AppCoroutineScope>()), get(), get(), get()) }
     single {
         com.azurpilot.ghio.proot.RuntimeRestorer(
-            androidApplication(), get(named<AppCoroutineScope>()), get(), get(), get(), get(),
+            androidApplication(), get(named<AppCoroutineScope>()), get(), get(), get(), get(), get(),
         )
     }
     single {

@@ -1,15 +1,19 @@
 package com.azurpilot.ghio.proot
 
 import android.app.ApplicationExitInfo
+import com.azurpilot.ghio.proot.RuntimeRestorer.Companion.restorePlan
 import com.azurpilot.ghio.proot.RuntimeRestorer.Companion.shouldRestoreRuntime
+import com.azurpilot.ghio.proot.RuntimeRestorer.RestorePlan
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 验证进程被系统杀掉后只在应当恢复时拉起 Runtime。
+ * 验证进程被系统杀掉后只在应当恢复时拉起 Runtime，且只在调度器原本在跑时准备运行环境。
  *
- * Verifies the Runtime is restored after a system kill only when it should be.
+ * Verifies the Runtime is restored after a system kill only when it should be, preparing the run
+ * environment only when the scheduler was running.
  */
 class RuntimeRestorerTest {
     private fun decide(
@@ -61,5 +65,19 @@ class RuntimeRestorerTest {
     fun fallsBackToIntentWithoutExitReasons() {
         assertTrue(decide(exitReason = null))
         assertFalse(decide(wanted = false, exitReason = null))
+    }
+
+    @Test
+    fun preparesEnvironmentOnlyWhenTheSchedulerWasRunning() {
+        fun plan(wanted: Boolean = true, schedulerWasRunning: Boolean, exitReason: Int? = ApplicationExitInfo.REASON_LOW_MEMORY) =
+            restorePlan(wanted, schedulerWasRunning, true, false, true, exitReason, null)
+
+        assertEquals(RestorePlan.SESSION_AND_ENVIRONMENT, plan(schedulerWasRunning = true))
+        assertEquals(RestorePlan.SESSION, plan(schedulerWasRunning = false))
+        assertEquals(RestorePlan.NONE, plan(wanted = false, schedulerWasRunning = true))
+        assertEquals(
+            RestorePlan.NONE,
+            plan(schedulerWasRunning = true, exitReason = ApplicationExitInfo.REASON_USER_REQUESTED),
+        )
     }
 }
