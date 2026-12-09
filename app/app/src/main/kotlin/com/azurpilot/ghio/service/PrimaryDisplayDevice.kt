@@ -2,6 +2,7 @@ package com.azurpilot.ghio.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.accessibilityservice.InputMethod
 import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.content.ComponentName
@@ -19,7 +20,9 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
 import com.azurpilot.ghio.constant.DefaultDisplayConfig.HEIGHT
 import com.azurpilot.ghio.constant.DefaultDisplayConfig.WIDTH
@@ -230,21 +233,84 @@ internal class PrimaryDisplayDevice(
                 node
             } ?: throw PrimaryDisplayException("text_field_unavailable", "No focused text field in the game")
             try {
-                val arguments = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, code)
-                }
-                check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
-                    "Could not enter the equipment code"
-                }
-                // 游戏在输入法提交后才解析装备码，等同上游输入后发送的回车。
-                if (!field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
-                    Timber.w("Equipment code entered but the IME enter action was not accepted")
-                }
+                // Unity 的输入框只在输入法提交（回车）后才读取文本；节点的 IME_ENTER 不会被当作提交，
+                // 所以 Android 13+ 走无障碍输入法连接：替换文本后发送回车键与编辑器动作。
+                // Unity fields read text only on an IME submit (Enter); the node's IME_ENTER is not
+                // treated as one, so Android 13+ uses the accessibility input connection to replace
+                // the text and send Enter plus the editor action.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    service.submitThroughInputMethod(packageName, code)
+                ) return@withContext
+                setTextAndImeEnter(field, code)
             } finally {
                 @Suppress("DEPRECATION")
                 field.recycle()
             }
         }
+    }
+
+    /**
+     * Android 13 以下的退路：直接写入节点文本并发 IME_ENTER；Unity 可能不提交，由运行时等待预览判定。
+     *
+     * Fallback below Android 13: writes the node text and sends IME_ENTER; Unity may not submit, and
+     * the runtime's preview wait decides.
+     */
+    private fun setTextAndImeEnter(field: AccessibilityNodeInfo, code: String) {
+        val arguments = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, code)
+        }
+        check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
+            "Could not enter the equipment code"
+        }
+        val entered = field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        Timber.i("Equipment code via node text (IME enter accepted=%s)", entered)
+    }
+
+    /**
+     * 通过无障碍输入法连接替换游戏输入框文本并提交。连接只在游戏输入框开始输入后才可用，
+     * 这里短暂等待；不属于游戏的连接一律不写。返回 false 表示连接不可用，由调用方退回节点写入。
+     *
+     * Replaces the game's field text through the accessibility input connection and submits it. The
+     * connection exists only after the game's field starts input, so this waits briefly and never
+     * writes to another app's connection. Returns false when no connection is usable so the caller
+     * falls back to node text.
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private suspend fun AccessibilityHelperService.submitThroughInputMethod(packageName: String, code: String): Boolean {
+        val method = inputMethod ?: return false.also { Timber.w("Accessibility input method unavailable") }
+        val connection = withTimeoutOrNull(TEXT_FIELD_WAIT_MS) {
+            var ready = gameConnection(method, packageName)
+            while (ready == null) {
+                delay(TEXT_FIELD_POLL_MS)
+                ready = gameConnection(method, packageName)
+            }
+            ready
+        } ?: return false.also { Timber.w("No accessibility input connection for %s", packageName) }
+        connection.performContextMenuAction(android.R.id.selectAll)
+        connection.commitText(code, 1, null)
+        val time = SystemClock.uptimeMillis()
+        connection.sendKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
+        connection.sendKeyEvent(KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
+        delay(EDITOR_ACTION_DELAY_MS)
+        // 回车后输入仍未结束时再补发编辑器动作，避免对已关闭的输入框重复提交。
+        // Send the editor action only if input is still active after Enter, avoiding a double submit.
+        val still = gameConnection(method, packageName)
+        if (still != null) {
+            val action = method.currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
+                ?.takeIf { it != EditorInfo.IME_ACTION_NONE && it != EditorInfo.IME_ACTION_UNSPECIFIED }
+                ?: EditorInfo.IME_ACTION_DONE
+            still.performEditorAction(action)
+        }
+        Timber.i("Equipment code via accessibility input method (enter sent, editor action=%s)", still != null)
+        return true
+    }
+
+    /** 游戏输入框已开始输入时返回其连接，否则 null / The game's connection once its input started, else null. */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun gameConnection(method: InputMethod, packageName: String): InputMethod.AccessibilityInputConnection? {
+        if (!method.currentInputStarted) return null
+        if (method.currentInputEditorInfo?.packageName != packageName) return null
+        return method.currentInputConnection
     }
 
     /**
@@ -438,6 +504,7 @@ internal class PrimaryDisplayDevice(
         private const val WINDOW_CACHE_SIZE = 32
         private const val TEXT_FIELD_WAIT_MS = 2_000L
         private const val TEXT_FIELD_POLL_MS = 100L
+        private const val EDITOR_ACTION_DELAY_MS = 300L
     }
 }
 
