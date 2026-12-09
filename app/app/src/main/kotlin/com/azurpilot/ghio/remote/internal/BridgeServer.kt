@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.azurpilot.ghio.bridge.InputControlUtils
 import com.azurpilot.ghio.bridge.NativeBridgeLib
+import com.azurpilot.ghio.domain.EquipmentCode
 import com.azurpilot.ghio.third.FakeContext
 import com.azurpilot.ghio.third.Ln
 import org.json.JSONException
@@ -117,14 +118,6 @@ object BridgeServer {
     private const val SCREENCAP_RETRY_INTERVAL_MS = 200L
     private const val DEFAULT_SWIPE_MS = 500L
     private const val JOIN_AFTER_KILL_MS = 1000L
-
-    /**
-     * 装备码文本上限，远小于协议行上限，限制逐键输入和剪贴板输出量。
-     *
-     * Equipment-code text cap, below the line cap, bounding key input and clipboard output.
-     */
-    private const val MAX_EQUIPMENT_CODE_LENGTH = 4096
-    private val EQUIPMENT_CODE_PATTERN = Regex("[A-Za-z0-9+/]+={0,2}")
 
     /**
      * 帧读取、触摸与装备码操作的串行锁：并发抢设备通道会堵死，shell 不进这把锁。
@@ -252,7 +245,9 @@ object BridgeServer {
                     JSONObject()
                         .put("ok", true)
                         .put("pong", true)
-                        .put("capabilities", JSONObject().put("equipmentCode", true)
+                        // 装备码输入只能落在虚拟屏上；没有虚拟屏时如实回报不支持，主屏模式由主屏桥回报。
+                        .put("capabilities", JSONObject()
+                            .put("equipmentCode", VirtualDisplayManager.getDisplayId() != VirtualDisplayManager.DISPLAY_NONE)
                             .put("appFocus", true)
                             .put("nativeGameResolution", true)
                             .put("sharedMemoryScreencap", SharedFrameServer.isRunning()))
@@ -455,28 +450,22 @@ object BridgeServer {
         }
     }
 
-    private fun validEquipmentCode(code: String): Boolean =
-        code.length in 16..MAX_EQUIPMENT_CODE_LENGTH && code.length % 4 == 0 &&
-            EQUIPMENT_CODE_PATTERN.matches(code)
-
     /**
-     * 仅读取剪贴板中的装备码文本，不展开 URI，也不返回其他剪贴板内容。
+     * 仅读取剪贴板中的装备码文本，不展开 URI，也不返回其他剪贴板内容。剪贴板与显示器无关，
+     * 主屏模式下也从这里读取：后台 App 读不到剪贴板，特权进程可以。
      *
      * Reads only equipment-code text from the clipboard, without resolving URIs or returning
-     * other clipboard content.
+     * other clipboard content. The clipboard is display-independent, so primary-display mode reads
+     * it here too: a background app cannot read the clipboard, the privileged process can.
      */
     private fun handleEquipmentCodeRead(reply: (JSONObject) -> Unit) {
         DEVICE_LOCK.withLock {
-            if (VirtualDisplayManager.getDisplayId() == VirtualDisplayManager.DISPLAY_NONE) {
-                reply(err("no active virtual display"))
-                return@withLock
-            }
             val clipboard = FakeContext.get().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = clipboard.primaryClip
             val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).text else null
             // 不先复制无界 CharSequence，避免把大剪贴板转换为协议响应。
-            val code = if (text != null && text.length <= MAX_EQUIPMENT_CODE_LENGTH) {
-                text.toString().trim().takeIf(::validEquipmentCode)
+            val code = if (text != null && text.length <= EquipmentCode.MAX_LENGTH) {
+                text.toString().trim().takeIf(EquipmentCode::isValid)
             } else null
             reply(ok().put("code", code ?: JSONObject.NULL))
         }
@@ -490,7 +479,7 @@ object BridgeServer {
      */
     private fun handleEquipmentCodeInput(request: JSONObject, reply: (JSONObject) -> Unit) {
         val code = request.getString("code")
-        require(validEquipmentCode(code)) { "invalid equipment code" }
+        require(EquipmentCode.isValid(code)) { "invalid equipment code" }
         DEVICE_LOCK.withLock {
             val displayId = VirtualDisplayManager.getDisplayId()
             if (displayId == VirtualDisplayManager.DISPLAY_NONE) {

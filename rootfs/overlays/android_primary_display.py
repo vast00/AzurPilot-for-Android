@@ -15,6 +15,10 @@ SOCKET_ENV = 'AZURPILOT_PRIMARY_SOCKET'
 LOCAL_VIRTUAL_BRIDGE = '127.0.0.1:22301'
 WIDTH, HEIGHT, CHANNELS = 1280, 720, 3
 MAX_REPLY_LINE = 4096
+# 主屏模式下改由主屏桥处理的特权桥请求 / Privileged-bridge requests served by the primary bridge.
+PRIMARY_BRIDGE_CALLS = ('ping', 'equipment_code_input')
+# 仍走特权桥、但特权服务缺席时只算普通失败的请求 / Still privileged, failing softly when absent.
+PRIVILEGED_OPTIONAL_CALLS = ('equipment_code_read',)
 
 
 class PrimaryDisplayError(Exception):
@@ -139,4 +143,25 @@ def patch_ap_module(module):
     route('azurpilot_android_shell', lambda self, cmd, timeout=30: {
         'ok': False, 'code': 1, 'stdout': '', 'stderr': 'Shell is unavailable in primary display mode',
     })
+
+    original_call_ok = backend._azurpilot_android_call_ok
+
+    @wraps(original_call_ok)
+    def call_ok(self, payload, frame=None):
+        method = payload.get('method') if isinstance(payload, dict) else None
+        if method not in PRIMARY_BRIDGE_CALLS + PRIVILEGED_OPTIONAL_CALLS or not self._android_primary_display:
+            return original_call_ok(self, payload, frame)
+        if method in PRIMARY_BRIDGE_CALLS:
+            # 能力协商与装备码输入在主屏桥完成，特权虚拟屏桥没有虚拟屏时做不了。
+            fields = {key: value for key, value in payload.items() if key != 'method'}
+            return device_call(method, package=self.package, **fields)[0]
+        from module.exception import RequestHumanTakeover, ScriptError
+
+        try:
+            # 剪贴板只有特权进程能在后台读到；主屏模式下特权服务可选，不可用时按普通失败处理。
+            return original_call_ok(self, payload, frame)
+        except RequestHumanTakeover as error:
+            raise ScriptError('Clipboard read needs the built-in Shizuku service') from error
+
+    backend._azurpilot_android_call_ok = call_ok
     backend._android_primary_adapter = True

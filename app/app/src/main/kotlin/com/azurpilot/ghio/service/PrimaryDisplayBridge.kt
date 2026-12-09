@@ -87,7 +87,12 @@ internal class PrimaryDisplayBridge(
             val request = JSONObject(line)
             val method = request.getString("method")
             if (method == "ping") {
-                response.put("primary", primarySelected())
+                val primary = primarySelected()
+                // 主屏装备码靠无障碍写入输入框，服务未连上时如实回报不支持。
+                val equipmentCode = primary && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    AccessibilityHelperService.connectedService != null
+                response.put("primary", primary)
+                    .put("capabilities", JSONObject().put("equipmentCode", equipmentCode))
             } else {
                 check(primarySelected()) { "Primary display mode is not selected" }
                 check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) { "Primary display needs Android 11 or later" }
@@ -101,6 +106,9 @@ internal class PrimaryDisplayBridge(
                             device.startApp(ComponentName.createRelative(packageName, activity))
                         }
                         "app_stop" -> device.stopApp(readPackage(request))
+                        "equipment_code_input" -> device.inputEquipmentCode(
+                            readPackage(request), request.getString("code").trim(),
+                        )
                         "screencap" -> {
                             val bytes = device.capture(readPackage(request))
                             response.put("width", WIDTH).put("height", HEIGHT)

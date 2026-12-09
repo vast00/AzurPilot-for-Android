@@ -15,12 +15,15 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
 import com.azurpilot.ghio.constant.DefaultDisplayConfig.HEIGHT
 import com.azurpilot.ghio.constant.DefaultDisplayConfig.WIDTH
+import com.azurpilot.ghio.domain.EquipmentCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -202,6 +205,62 @@ internal class PrimaryDisplayDevice(
         }
     }
 
+    /**
+     * 把装备码写入游戏当前聚焦的输入框并提交，对应上游 ADB 的输入文本加回车。运行时先点开输入框，
+     * 这里短暂等待游戏弹出可编辑的输入框；成功不表示游戏已加载装备预览。
+     *
+     * Writes the equipment code into the game's focused text field and submits it, matching
+     * upstream's ADB text input plus Enter. The runtime taps the text box first, so this briefly waits
+     * for the game's editable field; success does not imply the equipment preview has loaded.
+     *
+     * @param packageName 游戏包名，只向它的输入框写入 / the game package; only its field is written
+     * @param code 已校验的装备码 / the validated equipment code
+     */
+    suspend fun inputEquipmentCode(packageName: String, code: String) {
+        require(EquipmentCode.isValid(code)) { "Invalid equipment code" }
+        withContext(Dispatchers.Main.immediate) {
+            val service = service()
+            service.requireGame(packageName)
+            val field = withTimeoutOrNull(TEXT_FIELD_WAIT_MS) {
+                var node = service.focusedTextField(packageName)
+                while (node == null) {
+                    delay(TEXT_FIELD_POLL_MS)
+                    node = service.focusedTextField(packageName)
+                }
+                node
+            } ?: throw PrimaryDisplayException("text_field_unavailable", "No focused text field in the game")
+            try {
+                val arguments = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, code)
+                }
+                check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
+                    "Could not enter the equipment code"
+                }
+                // 游戏在输入法提交后才解析装备码，等同上游输入后发送的回车。
+                if (!field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                    Timber.w("Equipment code entered but the IME enter action was not accepted")
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                field.recycle()
+            }
+        }
+    }
+
+    /**
+     * 返回游戏中获得输入焦点的可编辑节点；不属于游戏或不可编辑时返回 null，避免写进别的 App。
+     *
+     * Returns the game's input-focused editable node, or null when it is not editable or belongs to
+     * another app, so text never lands elsewhere.
+     */
+    @Suppress("DEPRECATION")
+    private fun AccessibilityHelperService.focusedTextField(packageName: String): AccessibilityNodeInfo? {
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+        if (node.isEditable && node.packageName?.toString() == packageName) return node
+        node.recycle()
+        return null
+    }
+
     private fun service(): AccessibilityHelperService {
         check(isActive()) { "Primary display bridge stopped" }
         return checkNotNull(AccessibilityHelperService.connectedService) { "Accessibility service disconnected" }
@@ -377,6 +436,8 @@ internal class PrimaryDisplayDevice(
         private const val FOCUS_RETRIES = 10
         private const val FOCUS_RETRY_MS = 200L
         private const val WINDOW_CACHE_SIZE = 32
+        private const val TEXT_FIELD_WAIT_MS = 2_000L
+        private const val TEXT_FIELD_POLL_MS = 100L
     }
 }
 

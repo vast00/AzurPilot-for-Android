@@ -30,6 +30,7 @@ class PrimaryDisplayTest(unittest.TestCase):
         self.errors = SimpleNamespace(
             GameNotRunningError=type('GameNotRunningError', (Exception,), {}),
             ScriptError=type('ScriptError', (Exception,), {}),
+            RequestHumanTakeover=type('RequestHumanTakeover', (Exception,), {}),
         )
         patches = [
             patch.dict(sys.modules, {
@@ -47,6 +48,7 @@ class PrimaryDisplayTest(unittest.TestCase):
             'screenshot_azurpilot_android', 'click_azurpilot_android', 'swipe_azurpilot_android',
             'long_click_azurpilot_android', 'app_start_azurpilot_android',
             'app_stop_azurpilot_android', 'app_current_azurpilot_android', 'azurpilot_android_shell',
+            '_azurpilot_android_call_ok',
         ]
         original = Mock(return_value='original bridge')
         backend = type('AzurPilotAndroid', (), dict.fromkeys(methods, original))
@@ -94,6 +96,42 @@ class PrimaryDisplayTest(unittest.TestCase):
             self.assertEqual(local.screenshot_azurpilot_android(), 'original bridge')
             self.assertEqual(remote.screenshot_azurpilot_android(), 'original bridge')
             host.assert_called_once_with('ping')
+
+    def test_primary_equipment_input_and_capability_use_primary_bridge(self):
+        device, original = self._backend()
+        code = 'MC8wLzAvMC8wXDA='
+        with patch.object(adapter, 'call', side_effect=[
+            ({'primary': True}, None),
+            ({'ok': True, 'primary': True, 'capabilities': {'equipmentCode': True}}, None),
+            ({'ok': True}, None),
+        ]) as host:
+            ping = device._azurpilot_android_call_ok({'method': 'ping'})
+            device._azurpilot_android_call_ok({'method': 'equipment_code_input', 'code': code})
+        self.assertTrue(ping['capabilities']['equipmentCode'])
+        self.assertEqual(host.call_args_list[2].args, ('equipment_code_input',))
+        self.assertEqual(host.call_args_list[2].kwargs, {'package': self.game, 'code': code})
+        original.assert_not_called()
+
+    def test_primary_clipboard_read_stays_privileged_and_fails_softly(self):
+        device, original = self._backend()
+        original.side_effect = [{'ok': True, 'code': 'MC8wLzAvMC8wXDA='}, self.errors.RequestHumanTakeover()]
+        with patch.object(adapter, 'call', return_value=({'primary': True}, None)):
+            self.assertEqual(device._azurpilot_android_call_ok({'method': 'equipment_code_read'})['code'],
+                             'MC8wLzAvMC8wXDA=')
+            with self.assertRaises(self.errors.ScriptError):
+                device._azurpilot_android_call_ok({'method': 'equipment_code_read'})
+            original.side_effect = None
+            original.return_value = 'original bridge'
+            self.assertEqual(device._azurpilot_android_call_ok({'method': 'screencap'}), 'original bridge')
+
+    def test_virtual_mode_keeps_privileged_equipment_calls(self):
+        device, original = self._backend()
+        with patch.object(adapter, 'call', return_value=({'primary': False}, None)) as host:
+            self.assertEqual(device._azurpilot_android_call_ok({'method': 'ping'}), 'original bridge')
+            self.assertEqual(device._azurpilot_android_call_ok(
+                {'method': 'equipment_code_input', 'code': 'MC8wLzAvMC8wXDA='}), 'original bridge')
+        host.assert_called_once_with('ping')
+        self.assertEqual(original.call_count, 2)
 
     def test_invalid_dimensions_or_truncated_frame_fail_before_reshape(self):
         sock = MagicMock()
