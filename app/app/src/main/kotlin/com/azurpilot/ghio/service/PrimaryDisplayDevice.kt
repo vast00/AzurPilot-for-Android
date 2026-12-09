@@ -176,36 +176,86 @@ internal class PrimaryDisplayDevice(
      * Performs a touch given in 1280×720 space, scaled to the real landscape resolution, and waits for completion.
      */
     suspend fun gesture(packageName: String, x1: Int, y1: Int, x2: Int, y2: Int, duration: Long) {
+        requireTouch(x1, y1, x2, y2, duration)
+        withContext(Dispatchers.Main.immediate) {
+            val service = service()
+            service.requireGame(packageName)
+            val scale = TouchScale(checkNotNull(service.landscapeSize()) { "Primary display must be 16:9 in landscape" })
+            val path = Path().apply {
+                moveTo(scale.x(x1), scale.y(y1))
+                if (x1 != x2 || y1 != y2) lineTo(scale.x(x2), scale.y(y2))
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+            check(service.dispatchStroke(stroke, duration)) { "Primary display gesture did not complete" }
+        }
+    }
+
+    /**
+     * 拖到终点后保持按住 [holdMs] 再松手，避免列表惯性滚动；普通滑动仍走 [gesture]。
+     *
+     * Drags to the end point and keeps holding for [holdMs] before release so lists do not fling;
+     * ordinary swipes still use [gesture].
+     */
+    suspend fun drag(packageName: String, x1: Int, y1: Int, x2: Int, y2: Int, duration: Long, holdMs: Long) {
+        requireTouch(x1, y1, x2, y2, duration)
+        require(holdMs in 0..MAX_HOLD_MS) { "Invalid hold duration" }
+        withContext(Dispatchers.Main.immediate) {
+            val service = service()
+            service.requireGame(packageName)
+            val scale = TouchScale(checkNotNull(service.landscapeSize()) { "Primary display must be 16:9 in landscape" })
+            val end = scale.x(x2) to scale.y(y2)
+            val move = GestureDescription.StrokeDescription(
+                Path().apply {
+                    moveTo(scale.x(x1), scale.y(y1))
+                    lineTo(end.first, end.second)
+                },
+                0L, duration, holdMs > 0,
+            )
+            check(service.dispatchStroke(move, duration)) { "Primary display drag did not complete" }
+            if (holdMs > 0) {
+                // 原地延续同一笔划，手指停在终点直到松手。
+                val hold = move.continueStroke(
+                    Path().apply {
+                        moveTo(end.first, end.second)
+                        lineTo(end.first, end.second)
+                    },
+                    0L, holdMs, false,
+                )
+                check(service.dispatchStroke(hold, holdMs)) { "Primary display drag hold did not complete" }
+            }
+        }
+    }
+
+    private fun requireTouch(x1: Int, y1: Int, x2: Int, y2: Int, duration: Long) {
         require(x1 in 0 until WIDTH && x2 in 0 until WIDTH && y1 in 0 until HEIGHT && y2 in 0 until HEIGHT) {
             "Touch coordinates outside the 1280x720 primary display"
         }
         require(duration in 1..GestureDescription.getMaxGestureDuration()) { "Invalid gesture duration" }
-        withContext(Dispatchers.Main.immediate) {
-            val service = service()
-            service.requireGame(packageName)
-            val real = checkNotNull(service.landscapeSize()) { "Primary display must be 16:9 in landscape" }
-            // 取像素中心再放大，避免高分辨率下点击整体偏向左上。
-            fun sx(x: Int) = ((x + 0.5f) * real.x / WIDTH).coerceAtMost(real.x - 1f)
-            fun sy(y: Int) = ((y + 0.5f) * real.y / HEIGHT).coerceAtMost(real.y - 1f)
-            val path = Path().apply {
-                moveTo(sx(x1), sy(y1))
-                if (x1 != x2 || y1 != y2) lineTo(sx(x2), sy(y2))
+    }
+
+    /** 取像素中心再放大，避免高分辨率下触摸整体偏向左上。 / Scales pixel centers to avoid a top-left bias. */
+    private class TouchScale(private val real: Point) {
+        fun x(x: Int) = ((x + 0.5f) * real.x / WIDTH).coerceAtMost(real.x - 1f)
+        fun y(y: Int) = ((y + 0.5f) * real.y / HEIGHT).coerceAtMost(real.y - 1f)
+    }
+
+    private suspend fun AccessibilityHelperService.dispatchStroke(
+        stroke: GestureDescription.StrokeDescription,
+        duration: Long,
+    ): Boolean {
+        val gesture = GestureDescription.Builder()
+            .setDisplayId(Display.DEFAULT_DISPLAY)
+            .addStroke(stroke)
+            .build()
+        return withTimeoutOrNull(duration + GESTURE_CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                val sent = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription) = continuation.resume(true)
+                    override fun onCancelled(gestureDescription: GestureDescription) = continuation.resume(false)
+                }, null)
+                if (!sent) continuation.resume(false)
             }
-            val gesture = GestureDescription.Builder()
-                .setDisplayId(Display.DEFAULT_DISPLAY)
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
-                .build()
-            val done = withTimeoutOrNull(duration + GESTURE_CALLBACK_TIMEOUT_MS) {
-                suspendCancellableCoroutine { continuation ->
-                    val sent = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription) = continuation.resume(true)
-                        override fun onCancelled(gestureDescription: GestureDescription) = continuation.resume(false)
-                    }, null)
-                    if (!sent) continuation.resume(false)
-                }
-            }
-            check(done == true) { "Primary display gesture did not complete" }
-        }
+        } == true
     }
 
     /**
@@ -502,6 +552,7 @@ internal class PrimaryDisplayDevice(
         private const val FOCUS_RETRIES = 10
         private const val FOCUS_RETRY_MS = 200L
         private const val WINDOW_CACHE_SIZE = 32
+        private const val MAX_HOLD_MS = 5_000L
         private const val TEXT_FIELD_WAIT_MS = 2_000L
         private const val TEXT_FIELD_POLL_MS = 100L
         private const val EDITOR_ACTION_DELAY_MS = 300L

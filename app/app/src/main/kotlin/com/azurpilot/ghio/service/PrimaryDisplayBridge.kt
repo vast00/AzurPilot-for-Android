@@ -126,6 +126,12 @@ internal class PrimaryDisplayBridge(
                             request.getInt("x2"), request.getInt("y2"),
                             request.getLong("duration"),
                         )
+                        "drag" -> device.drag(
+                            readPackage(request),
+                            request.getInt("x1"), request.getInt("y1"),
+                            request.getInt("x2"), request.getInt("y2"),
+                            request.getLong("duration"), request.optLong("hold", 0L),
+                        )
                         else -> error("Unknown primary display method: $method")
                     }
                 }

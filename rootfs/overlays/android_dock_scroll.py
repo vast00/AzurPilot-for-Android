@@ -1,26 +1,30 @@
-"""船坞卡片对齐：改完筛选后滚回顶部，扫描前按截图里卡片的实际位置对齐网格。
+"""船坞列表强制回顶：每批筛选、排序、收藏设置后把列表拖回顶部，并核对卡片是否与写死网格对齐。
 
-上游 ShipScanner 和卡片点击使用写死的 CARD_GRIDS（首行顶边 y=76、行距 227）。实测选旗舰、
-清空筛选后的选前排页面，滚动条在顶部，卡片却整体上移约 40 像素，首行顶部被标题栏遮住，
-等级、心情全部读错。这里做两件事：
-1. 每批筛选、排序、收藏设置结束（wait_loading=True）后，滚动条不在顶部就拖回顶部；
-2. 每次 ShipScanner 扫描前，从截图找出卡片行的实际顶边，算出相对写死网格的偏移，
-   在该扫描器实例上平移网格（子扫描器和卡片按钮随之平移），不改模块全局网格。
-跨页的 DockScanner 自带重新定位，其内部扫描器不参与对齐。缺少目标时只告警跳过，
+上游 ShipScanner 和卡片点击使用写死的 CARD_GRIDS（首行顶边 y=76、行距 227），不检测卡片实际位置。
+实测选旗舰、清空筛选后的选前排页面，卡片整体上移约 40 像素，首行顶部被标题栏遮住，等级、心情全部
+读错；此时行数少、滚动条滑块很长，40 像素只让滑块动 1–2 像素，上游判断为「已在顶部」不会拖动。
+这里在每批设置结束（wait_loading=True）后：
+1. 滚动条明显不在顶部时，先用上游 DOCK_SCROLL.set_top 拖滚动条回顶部（长列表时滑块短、读数准）；
+2. 不论滚动条读数，在卡片区按住向下拖内容并在终点停住再松手，利用列表顶端回弹回到真正的顶部；
+3. 截图找第一条卡片行顶边，与写死网格比较；偏差超过容差就重拖，最多 3 次；
+4. 仍未对齐时记录状态，随后的 ShipScanner 扫描直接返回空结果，宁可这次不选船也不按错位读数选错船。
+不平移任何网格。跨页的 DockScanner 自带重新定位，不受影响。缺少目标时只告警跳过，
 仅在 Android 运行时安装延迟导入钩子，不改写热更源码。
 
-Dock card alignment: scrolls back to the top after filter changes and aligns the card grid to
-where the cards actually are before each scan.
+Dock force-to-top: after each batch of dock filter, sort or favourite settings, drags the list back
+to the top and checks the cards line up with the hard-coded grid.
 
 Upstream's ShipScanner and card taps use the hard-coded CARD_GRIDS (first row top at y=76, row
-pitch 227). On the flagship picker, and the vanguard picker after the filter is cleared, the
-scrollbar sits at the top while the cards are shifted up by about 40 pixels, hiding the first
-row's top under the header, so every level and morale reads wrong. This (1) drags the scrollbar
-to the top after each batch of dock settings when it is not there, and (2) before every
-ShipScanner scan, finds the actual card-row top edges in the screenshot, computes the offset from
-the hard-coded grid and moves that scanner instance's grids (sub-scanners and card buttons move
-with it) without touching the module-level grids. DockScanner, which repositions on its own, is
-left alone. Missing targets only warn; installs lazy import hooks only in the Android runtime.
+pitch 227) without locating the cards. On the flagship picker, and the vanguard picker after the
+filter is cleared, the cards sit about 40 pixels too high and every level and morale reads wrong;
+with few rows the scrollbar thumb is long, so 40 pixels barely move it and upstream thinks the list
+is already at the top. After each batch of settings (wait_loading=True) this (1) drags the
+scrollbar to the top first when it clearly is not, (2) always drags the content down on the card
+area and holds before release so the list settles at its real top, (3) finds the first card row's
+top edge and compares it with the grid, retrying up to three times, and (4) when still misaligned,
+makes the next ShipScanner scans return nothing so no ship is picked from misread cards. No grid is
+ever moved; DockScanner keeps repositioning on its own. Missing targets only warn; installs lazy
+import hooks only in the Android runtime.
 """
 
 import functools
@@ -28,6 +32,7 @@ import importlib.abc
 import importlib.machinery
 import inspect
 import sys
+import time
 
 DOCK_TARGET = 'module.retire.dock'
 SCANNER_TARGET = 'module.retire.scanner'
@@ -37,8 +42,6 @@ SETTERS = ('dock_favourite_set', 'dock_sort_method_dsc_set', 'dock_filter_set')
 # 写死网格的几何（1280x720）/ Geometry of the hard-coded grid at 1280x720.
 GRID_TOP = 76
 ROW_PITCH = 227
-# 卡片顶部属性条（稀有度、等级、心情、状态）高度 / Height of the card top attribute strip.
-CARD_STRIP = 80
 # 卡片区可见范围：上为标题栏下沿，下为底部选择栏上沿 / Visible card area between header and bottom bar.
 VISIBLE_TOP = 56
 VISIBLE_BOTTOM = 625
@@ -47,6 +50,19 @@ SCAN_X = (258, 1240)
 GAP_STD = 20
 MIN_GAP_ROWS = 6
 MIN_CARD_ROWS = 10
+# 对齐容差与重试次数 / Alignment tolerance and retries.
+ALIGN_TOLERANCE = 6
+ALIGN_ATTEMPTS = 3
+# 在卡片区从上往下拖内容，终点停住再松手，避免惯性甩动 / Drag content down on the cards, hold before release.
+DRAG_FROM = (700, 230)
+DRAG_TO = (700, 600)
+DRAG_SECONDS = 0.35
+HOLD_SECONDS = 0.5
+# 未对齐状态只影响紧随其后的扫描 / A misalignment only gates scans that follow shortly after.
+GATE_SECONDS = 120
+
+# 最近一次核对结果 / The latest alignment check.
+ALIGNMENT = {'ok': True, 'offset': None, 'time': 0.0}
 
 
 def _warn(module, message):
@@ -58,10 +74,10 @@ def _warn(module, message):
 
 
 def card_phase(row_std, y0=VISIBLE_TOP):
-    """从逐行标准差找第一条「空白行→卡片」顶边，返回相对写死网格的相位偏移，找不到返回 None。
+    """从逐行标准差找第一条「空白行→卡片」顶边，返回相对写死网格的偏移，找不到返回 None。
 
-    Finds the first gap-to-card top edge in per-row standard deviations and returns its phase
-    offset from the hard-coded grid in (-ROW_PITCH/2, ROW_PITCH/2], or None when none is found.
+    Finds the first gap-to-card top edge in per-row standard deviations and returns its offset from
+    the hard-coded grid in (-ROW_PITCH/2, ROW_PITCH/2], or None when none is found.
 
     Args:
         row_std (Sequence[float]): 自 y0 起每一行的灰度标准差 / per-row std starting at y0.
@@ -81,20 +97,6 @@ def card_phase(row_std, y0=VISIBLE_TOP):
     return None
 
 
-def grid_offset(phase):
-    """把相位换成可用偏移：两行属性条都要落在可见范围内，取绝对值最小的候选。
-
-    Turns a phase into a usable offset whose two scanned rows keep their attribute strips inside
-    the visible area, preferring the smallest shift.
-    """
-    candidates = sorted((phase + ROW_PITCH * k for k in (-1, 0, 1, 2)), key=abs)
-    for offset in candidates:
-        top = GRID_TOP + offset
-        if top >= VISIBLE_TOP and top + ROW_PITCH + CARD_STRIP <= VISIBLE_BOTTOM:
-            return offset
-    return 0
-
-
 def row_std(image):
     """截图卡片区逐行灰度标准差 / Per-row grayscale std of the card area."""
     import numpy as np
@@ -104,16 +106,67 @@ def row_std(image):
     return np.std(gray, axis=1).tolist()
 
 
-def detect_offset(image):
-    """返回卡片网格应平移的 y 偏移；无法判断时返回 0 / The y shift for the card grid, 0 if unknown."""
-    phase = card_phase(row_std(image))
-    return 0 if phase is None else grid_offset(phase)
+def measure_offset(image):
+    """卡片相对写死网格的偏移；看不到卡片时返回 None / Card offset from the grid, None without cards."""
+    return card_phase(row_std(image))
+
+
+def is_aligned(offset):
+    """看不到卡片（空列表）视为对齐 / No visible cards counts as aligned."""
+    return offset is None or abs(offset) <= ALIGN_TOLERANCE
+
+
+def _drag_down(device):
+    """按住向下拖内容并停住再松手；主屏走带停顿的拖动，其他后端走上游 drag。
+
+    Drags the content down and holds before release; primary mode uses its hold-capable drag,
+    other backends use upstream drag.
+    """
+    hold = getattr(device, 'android_drag_hold', None)
+    if callable(hold):
+        hold(DRAG_FROM, DRAG_TO, duration=DRAG_SECONDS, hold=HOLD_SECONDS)
+    else:
+        device.drag(DRAG_FROM, DRAG_TO, segments=1, shake=(0, 0), point_random=(0, 0, 0, 0),
+                    shake_random=(0, 0, 0, 0), swipe_duration=DRAG_SECONDS, hold_duration=HOLD_SECONDS,
+                    name='DOCK_TOP')
+
+
+def force_top(self, module, scroll):
+    """把船坞列表强制拖回顶部并核对对齐，最多重拖 ALIGN_ATTEMPTS 次；返回是否已对齐。
+
+    Forces the dock list back to the top and checks alignment, retrying up to ALIGN_ATTEMPTS times;
+    returns whether the cards line up.
+    """
+    logger = module.logger
+    # 用新截图判断：筛选刚确认，旧截图可能还是切换前的列表。
+    self.device.screenshot()
+    if scroll.appear(main=self) and not scroll.at_top(main=self):
+        # 长列表时滑块短、读数准，先拖滚动条把大段距离收回来。
+        scroll.set_top(main=self)
+    offset = None
+    for attempt in range(1, ALIGN_ATTEMPTS + 1):
+        logger.info(f'[船坞] 强制滚到顶部（第 {attempt} 次）')
+        _drag_down(self.device)
+        loading = getattr(self, 'handle_dock_cards_loading', None)
+        if callable(loading):
+            loading(skip_first_screenshot=False)
+        else:
+            self.device.screenshot()
+        offset = measure_offset(self.device.image)
+        if is_aligned(offset):
+            logger.info(f'[船坞] 卡片已对齐（偏移 {offset or 0} px）')
+            ALIGNMENT.update(ok=True, offset=offset, time=time.monotonic())
+            return True
+        logger.warning(f'[船坞] 卡片未对齐（偏移 {offset} px），重新拖动')
+    logger.warning(f'[船坞] 卡片未对齐（偏移 {offset} px），本次不识别舰船，避免按错位读数选船')
+    ALIGNMENT.update(ok=False, offset=offset, time=time.monotonic())
+    return False
 
 
 def patch_dock(module):
-    """为船坞设置接入「回到顶部」；缺少目标时跳过，重复调用无副作用。
+    """为船坞设置接入「强制回顶并核对」；缺少目标时跳过，重复调用无副作用。
 
-    Adds the scroll-to-top step to dock settings; skips missing targets and is idempotent.
+    Adds the force-to-top check to dock settings; skips missing targets and is idempotent.
     """
     dock = getattr(module, 'Dock', None)
     scroll = getattr(module, 'DOCK_SCROLL', None)
@@ -124,14 +177,13 @@ def patch_dock(module):
         return
 
     def ensure_top(self):
-        # 用新截图判断：筛选刚确认，旧截图可能还是切换前的列表。
-        self.device.screenshot()
-        if not scroll.appear(main=self) or scroll.at_top(main=self):
-            return
-        module.logger.info('[船坞] 列表不在顶部，先滚回顶部再识别')
-        if scroll.set_top(main=self) and callable(getattr(self, 'handle_dock_cards_loading', None)):
-            # 拖动后刷新截图并等卡片稳定，后续扫描读的是对齐后的画面。
-            self.handle_dock_cards_loading(skip_first_screenshot=False)
+        try:
+            return force_top(self, module, scroll)
+        except Exception as error:
+            # 回顶失败不能打断上游流程；记为未对齐，让随后的扫描放弃本次选船。
+            module.logger.warning(f'[船坞] 强制滚到顶部失败: {error}')
+            ALIGNMENT.update(ok=False, offset=None, time=time.monotonic())
+            return False
 
     def wrap(original):
         signature = inspect.signature(original)
@@ -145,7 +197,7 @@ def patch_dock(module):
                 wait_loading = bound.arguments.get('wait_loading', True)
             except TypeError:
                 wait_loading = True
-            # wait_loading=False 是连续设置中的一步，等这一批最后一次设置再对齐，避免重复拖动。
+            # wait_loading=False 是连续设置中的一步，等这一批最后一次设置再回顶，避免重复拖动。
             if wait_loading:
                 ensure_top(self)
             return result
@@ -161,16 +213,21 @@ def patch_dock(module):
     dock._android_dock_scroll_adapter = True
 
 
-def patch_scanner(module):
-    """扫描前按截图对齐 ShipScanner 网格；DockScanner 内部扫描器除外，重复调用无副作用。
+def misaligned_recently(now=None):
+    """最近一次核对未对齐且仍在有效期内 / The latest check failed and is still recent."""
+    now = time.monotonic() if now is None else now
+    return not ALIGNMENT['ok'] and now - ALIGNMENT['time'] <= GATE_SECONDS
 
-    Aligns ShipScanner grids to the screenshot before each scan, except DockScanner's inner
-    scanner; idempotent.
+
+def patch_scanner(module):
+    """未对齐时让 ShipScanner 扫描返回空结果；不平移网格，DockScanner 内部扫描器除外，可重复调用。
+
+    Makes ShipScanner scans return nothing while misaligned, without moving any grid; DockScanner's
+    inner scanner is exempt; idempotent.
     """
     scanner_cls = getattr(module, 'ShipScanner', None)
-    if scanner_cls is None or not callable(getattr(scanner_cls, 'scan', None)) \
-            or not callable(getattr(scanner_cls, 'move', None)):
-        _warn(module, 'Android 船坞网格对齐与当前源码不匹配（缺少 ShipScanner.scan/move），已跳过')
+    if scanner_cls is None or not callable(getattr(scanner_cls, 'scan', None)):
+        _warn(module, 'Android 船坞对齐检查与当前源码不匹配（缺少 ShipScanner.scan），已跳过')
         return
     if getattr(scanner_cls, '_android_dock_align_adapter', False):
         return
@@ -179,19 +236,10 @@ def patch_scanner(module):
 
     @functools.wraps(original_scan)
     def scan(self, image, *args, **kwargs):
-        if not getattr(self, '_android_no_align', False) and image is not None:
-            try:
-                target = detect_offset(image)
-            except Exception as error:
-                target = getattr(self, '_android_grid_offset', 0)
-                if logger is not None:
-                    logger.warning(f'[船坞] 卡片网格对齐失败，沿用当前位置: {error}')
-            current = getattr(self, '_android_grid_offset', 0)
-            if target != current:
-                self.move((0, target - current))
-                self._android_grid_offset = target
-                if logger is not None:
-                    logger.info(f'[船坞] 卡片网格按截图对齐: 偏移 {target}（写死网格首行顶边 y={GRID_TOP}）')
+        if not getattr(self, '_android_no_align', False) and misaligned_recently():
+            if logger is not None:
+                logger.warning(f'[船坞] 卡片未对齐（偏移 {ALIGNMENT["offset"]} px），跳过本次识别')
+            return []
         return original_scan(self, image, *args, **kwargs)
 
     scanner_cls.scan = scan
@@ -205,7 +253,7 @@ def patch_scanner(module):
             init(self, *args, **kwargs)
             inner = getattr(self, 'scanner', None)
             if inner is not None:
-                # 跨页扫描自己按空白行重新定位，避免两套平移叠加。
+                # 跨页扫描自己按空白行重新定位，不受回顶核对影响。
                 inner._android_no_align = True
         dock_scanner.__init__ = dock_scanner_init
 
@@ -248,9 +296,9 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 
 def install():
-    """延迟接入船坞对齐；已导入时立即接线，重复安装无副作用。
+    """延迟接入船坞回顶；已导入时立即接线，重复安装无副作用。
 
-    Lazily connects dock alignment, patching already imported modules idempotently.
+    Lazily connects the dock force-to-top, patching already imported modules idempotently.
     """
     for target in TARGETS:
         module = sys.modules.get(target)

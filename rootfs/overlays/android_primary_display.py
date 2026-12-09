@@ -144,6 +144,24 @@ def patch_ap_module(module):
         'ok': False, 'code': 1, 'stdout': '', 'stderr': 'Shell is unavailable in primary display mode',
     })
 
+    def android_drag_hold(self, p1, p2, duration=0.35, hold=0.5):
+        """拖到终点后停住再松手，避免惯性；只供需要精确停位的拖动使用，普通滑动不变。
+
+        Drags and holds at the end before release to avoid a fling; used only where a precise
+        stop matters, leaving ordinary swipes unchanged.
+        """
+        if not self._android_primary_display:
+            return self.drag(p1, p2, segments=1, shake=(0, 0), point_random=(0, 0, 0, 0),
+                             shake_random=(0, 0, 0, 0), swipe_duration=duration, hold_duration=hold,
+                             name='DRAG_HOLD')
+        ms = max(1, int(duration * 1000))
+        hold_ms = max(0, int(hold * 1000))
+        device_call('drag', package=self.package, x1=int(p1[0]), y1=int(p1[1]),
+                    x2=int(p2[0]), y2=int(p2[1]), duration=ms, hold=hold_ms,
+                    timeout=max(10, (ms + hold_ms) / 1000 + 5))
+
+    backend.android_drag_hold = android_drag_hold
+
     original_call_ok = backend._azurpilot_android_call_ok
 
     @wraps(original_call_ok)

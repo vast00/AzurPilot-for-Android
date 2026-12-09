@@ -97,6 +97,27 @@ class PrimaryDisplayTest(unittest.TestCase):
             self.assertEqual(remote.screenshot_azurpilot_android(), 'original bridge')
             host.assert_called_once_with('ping')
 
+    def test_drag_hold_uses_primary_bridge_and_keeps_swipe_unchanged(self):
+        device, original = self._backend()
+        with patch.object(adapter, 'call', side_effect=[({'primary': True}, None), ({}, None), ({}, None)]) as host:
+            device.android_drag_hold((700, 230), (700, 600), duration=0.35, hold=0.5)
+            device.swipe_azurpilot_android((1, 2), (3, 4), 0.2)
+        drag = host.call_args_list[1]
+        self.assertEqual(drag.args[0], 'drag')
+        self.assertEqual({k: drag.kwargs[k] for k in ('x1', 'y1', 'x2', 'y2', 'duration', 'hold')},
+                         {'x1': 700, 'y1': 230, 'x2': 700, 'y2': 600, 'duration': 350, 'hold': 500})
+        self.assertEqual(host.call_args_list[2].args[0], 'swipe')
+        self.assertNotIn('hold', host.call_args_list[2].kwargs)
+        original.assert_not_called()
+
+    def test_drag_hold_falls_back_to_upstream_drag_outside_primary(self):
+        device, _ = self._backend('192.0.2.1:22301')
+        device.drag = Mock()
+        with patch.object(adapter, 'call') as host:
+            device.android_drag_hold((700, 230), (700, 600), duration=0.35, hold=0.5)
+            host.assert_not_called()
+        self.assertEqual(device.drag.call_args.kwargs['hold_duration'], 0.5)
+
     def test_primary_equipment_input_and_capability_use_primary_bridge(self):
         device, original = self._backend()
         code = 'MC8wLzAvMC8wXDA='
