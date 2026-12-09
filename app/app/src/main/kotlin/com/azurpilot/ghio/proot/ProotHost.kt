@@ -567,7 +567,7 @@ class ProotHost(
      */
     private fun syncHostOverlay() {
         listOf(
-            HOST_OVERLAY_NAME, "sitecustomize.py", "android_ocr.py", "android_equipment.py",
+            HOST_OVERLAY_NAME, "sitecustomize.py", "android_ocr.py", "android_equipment.py", "android_dock_scroll.py",
             "android_device.py", "android_app_launch.py", "android_primary_display.py", "android_capture.py",
             "android_ntp.py", "android_update.py",
         ).forEach { name ->

@@ -28,6 +28,17 @@ if os.environ.get("AZURPILOT_ANDROID") == "1":
 
     install_equipment()
 
+    try:
+        from android_dock_scroll import install as install_dock_scroll
+
+        install_dock_scroll()
+    except ImportError as error:
+        # 老 APK 同步的 rootfs 可能没有这个文件：缺失时跳过，不影响其余启动设置。
+        import sys as _sys
+
+        print(f'[azurpilot] android_dock_scroll overlay unavailable, skipped: {error}',
+              file=_sys.stderr)
+
     from android_device import install as install_device
 
     install_device()

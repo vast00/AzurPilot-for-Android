@@ -181,9 +181,10 @@ class EquipmentAdapterTest(unittest.TestCase):
         launch = Mock()
         capture = Mock()
         ntp = Mock()
+        dock_scroll = Mock()
         with patch.dict(sys.modules, android_equipment=equipment, android_process_compat=process,
                         android_update=update, android_device=device, android_app_launch=launch,
-                        android_capture=capture, android_ntp=ntp):
+                        android_capture=capture, android_ntp=ntp, android_dock_scroll=dock_scroll):
             for enabled in ('0', '1'):
                 with patch.dict('os.environ', {'AZURPILOT_ANDROID': enabled,
                                               'AZURPILOT_OCR_ADDRESS': ''}):
@@ -194,6 +195,7 @@ class EquipmentAdapterTest(unittest.TestCase):
                 self.assertEqual(launch.install.call_count, int(enabled))
                 self.assertEqual(capture.install.call_count, int(enabled))
                 self.assertEqual(ntp.install.call_count, int(enabled))
+                self.assertEqual(dock_scroll.install.call_count, int(enabled))
 
 
 if __name__ == '__main__':
