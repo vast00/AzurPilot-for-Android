@@ -1,43 +1,47 @@
-"""船坞列表强制回顶：每批筛选、排序、收藏设置后把列表拖回顶部，并核对卡片是否与写死网格对齐。
+"""选船前船坞强制回顶：只在紧急委托选船的扫描前把列表拖回顶部，并核对卡片是否与写死网格对齐。
 
 上游 ShipScanner 和卡片点击使用写死的 CARD_GRIDS（首行顶边 y=76、行距 227），不检测卡片实际位置。
 实测选旗舰、清空筛选后的选前排页面，卡片整体上移约 40 像素，首行顶部被标题栏遮住，等级、心情全部
 读错；此时行数少、滚动条滑块很长，40 像素只让滑块动 1–2 像素，上游判断为「已在顶部」不会拖动。
-这里在每批设置结束（wait_loading=True）后：
-1. 滚动条明显不在顶部时，先用上游 DOCK_SCROLL.set_top 拖滚动条回顶部（长列表时滑块短、读数准）；
+这里只接管「选船」：选前排（get_common_rarity_dd）、选旗舰（get_common_rarity_cv）期间，
+第一次扫描前，以及期间排序或筛选改变（如「倒序」重试）后的下一次扫描前：
+1. 滚动条明显不在顶部时，先用上游 DOCK_SCROLL.set_top 拖滚动条回顶部；
 2. 不论滚动条读数，在卡片区按住向下拖内容并在终点停住再松手，利用列表顶端回弹回到真正的顶部；
 3. 截图找第一条卡片行顶边，与写死网格比较；偏差超过容差就重拖，最多 3 次；
-4. 仍未对齐时记录状态，随后的 ShipScanner 扫描直接返回空结果，宁可这次不选船也不按错位读数选错船。
-不平移任何网格。跨页的 DockScanner 自带重新定位，不受影响。缺少目标时只告警跳过，
-仅在 Android 运行时安装延迟导入钩子，不改写热更源码。
+4. 仍未对齐时，本次选船的扫描都返回空结果，宁可这次不选船也不按错位读数选错船。
+清空筛选（_dock_reset）、单纯的收藏、排序、筛选设置都不滑动；同一次选船内没有改变排序或筛选的
+重复扫描（如等心情）不再重复拖动。不平移任何网格；跨页的 DockScanner 不受影响。缺少目标时只告警
+跳过，仅在 Android 运行时安装延迟导入钩子，不改写热更源码。
 
-Dock force-to-top: after each batch of dock filter, sort or favourite settings, drags the list back
-to the top and checks the cards line up with the hard-coded grid.
-
-Upstream's ShipScanner and card taps use the hard-coded CARD_GRIDS (first row top at y=76, row
-pitch 227) without locating the cards. On the flagship picker, and the vanguard picker after the
-filter is cleared, the cards sit about 40 pixels too high and every level and morale reads wrong;
-with few rows the scrollbar thumb is long, so 40 pixels barely move it and upstream thinks the list
-is already at the top. After each batch of settings (wait_loading=True) this (1) drags the
-scrollbar to the top first when it clearly is not, (2) always drags the content down on the card
-area and holds before release so the list settles at its real top, (3) finds the first card row's
+Dock force-to-top before picking ships: only while GemsFarming picks a vanguard
+(get_common_rarity_dd) or a flagship (get_common_rarity_cv), before the first scan and before the
+next scan after a sort or filter change within that pick (e.g. the descending retry), this drags
+the list back to the top and checks the cards line up with the hard-coded grid (first row top at
+y=76, row pitch 227). It (1) drags the scrollbar to the top first when it clearly is not, (2) always
+drags the content down on the card area and holds before release, (3) finds the first card row's
 top edge and compares it with the grid, retrying up to three times, and (4) when still misaligned,
-makes the next ShipScanner scans return nothing so no ship is picked from misread cards. No grid is
-ever moved; DockScanner keeps repositioning on its own. Missing targets only warn; installs lazy
-import hooks only in the Android runtime.
+makes the scans of that pick return nothing so no ship is picked from misread cards. Clearing the
+filter (_dock_reset) and plain favourite, sort or filter settings never scroll, and repeated scans
+within one pick without a sort or filter change do not drag again. No grid is ever moved;
+DockScanner is untouched. Missing targets only warn; installs lazy import hooks only in the Android
+runtime.
 """
 
 import functools
 import importlib.abc
 import importlib.machinery
-import inspect
 import sys
-import time
 
 DOCK_TARGET = 'module.retire.dock'
 SCANNER_TARGET = 'module.retire.scanner'
-TARGETS = (DOCK_TARGET, SCANNER_TARGET)
+SELECTION_TARGET = 'module.campaign.fleet_selection'
+GEMS_TARGET = 'module.campaign.gems_farming'
+TARGETS = (DOCK_TARGET, SCANNER_TARGET, SELECTION_TARGET, GEMS_TARGET)
+# 改变列表内容的船坞设置：选船期间调用后，下一次扫描前重新回顶 / Settings that change the list.
 SETTERS = ('dock_favourite_set', 'dock_sort_method_dsc_set', 'dock_filter_set')
+# 选船入口：所属类与方法 / Ship-picking entry points: owner class and method.
+PICKERS = {SELECTION_TARGET: ('FleetSelectionMixin', 'get_common_rarity_cv'),
+           GEMS_TARGET: ('GemsFarming', 'get_common_rarity_dd')}
 
 # 写死网格的几何（1280x720）/ Geometry of the hard-coded grid at 1280x720.
 GRID_TOP = 76
@@ -58,11 +62,12 @@ DRAG_FROM = (700, 230)
 DRAG_TO = (700, 600)
 DRAG_SECONDS = 0.35
 HOLD_SECONDS = 0.5
-# 未对齐状态只影响紧随其后的扫描 / A misalignment only gates scans that follow shortly after.
-GATE_SECONDS = 120
 
-# 最近一次核对结果 / The latest alignment check.
-ALIGNMENT = {'ok': True, 'offset': None, 'time': 0.0}
+# 当前选船的状态：main 为选船对象，pending 表示下一次扫描前需要回顶，ok 为本次核对结果，
+# busy 防止回顶时等待加载的内部扫描再次触发。
+# State of the current pick: the picker, whether the next scan must scroll first, the latest
+# check result, and a guard against the loading scans made while scrolling.
+SELECTION = {'main': None, 'pending': False, 'ok': True, 'offset': None, 'busy': False}
 
 
 def _warn(module, message):
@@ -155,51 +160,86 @@ def force_top(self, module, scroll):
         offset = measure_offset(self.device.image)
         if is_aligned(offset):
             logger.info(f'[船坞] 卡片已对齐（偏移 {offset or 0} px）')
-            ALIGNMENT.update(ok=True, offset=offset, time=time.monotonic())
+            SELECTION['offset'] = offset
             return True
         logger.warning(f'[船坞] 卡片未对齐（偏移 {offset} px），重新拖动')
     logger.warning(f'[船坞] 卡片未对齐（偏移 {offset} px），本次不识别舰船，避免按错位读数选船')
-    ALIGNMENT.update(ok=False, offset=offset, time=time.monotonic())
+    SELECTION['offset'] = offset
     return False
 
 
-def patch_dock(module):
-    """为船坞设置接入「强制回顶并核对」；缺少目标时跳过，重复调用无副作用。
+def _dock_scroll():
+    """取上游 DOCK_SCROLL；船坞模块未加载时返回 None / Upstream DOCK_SCROLL, None before the dock loads."""
+    module = sys.modules.get(DOCK_TARGET)
+    return getattr(module, 'DOCK_SCROLL', None)
 
-    Adds the force-to-top check to dock settings; skips missing targets and is idempotent.
+
+def align_before_scan(logger_module):
+    """选船期间需要时回顶并核对，返回本次选船能否识别 / Scrolls and checks when needed during a pick."""
+    main = SELECTION['main']
+    if main is None or SELECTION['busy'] or not SELECTION['pending']:
+        return SELECTION['ok']
+    SELECTION['pending'] = False
+    scroll = _dock_scroll()
+    if scroll is None:
+        return SELECTION['ok']
+    SELECTION['busy'] = True
+    try:
+        SELECTION['ok'] = force_top(main, logger_module, scroll)
+    except Exception as error:
+        # 回顶失败不能打断上游流程；记为未对齐，让本次选船放弃识别。
+        logger_module.logger.warning(f'[船坞] 强制滚到顶部失败: {error}')
+        SELECTION['ok'] = False
+    finally:
+        SELECTION['busy'] = False
+    return SELECTION['ok']
+
+
+def patch_picker(module, owner_name, method_name):
+    """选船入口：进入时登记选船对象并要求首次扫描前回顶，结束后清空；可重复调用。
+
+    Marks a pick: registers the picker, requires a scroll before its first scan, clears afterwards.
+    """
+    owner = getattr(module, owner_name, None)
+    original = getattr(owner, method_name, None) if owner is not None else None
+    if not callable(original):
+        _warn(module, f'Android 船坞选船回顶跳过 {owner_name}.{method_name}：当前源码没有此方法')
+        return
+    if getattr(original, '_android_dock_pick', False):
+        return
+
+    @functools.wraps(original)
+    def picker(self, *args, **kwargs):
+        previous = dict(SELECTION)
+        SELECTION.update(main=self, pending=True, ok=True, offset=None, busy=False)
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            SELECTION.clear()
+            SELECTION.update(previous)
+
+    picker._android_dock_pick = True
+    setattr(owner, method_name, picker)
+
+
+def patch_dock(module):
+    """船坞设置只在选船期间标记「下一次扫描前回顶」，本身从不滑动；可重复调用。
+
+    Dock settings only mark a pending scroll during a pick and never scroll themselves; idempotent.
     """
     dock = getattr(module, 'Dock', None)
-    scroll = getattr(module, 'DOCK_SCROLL', None)
-    if dock is None or scroll is None:
-        _warn(module, 'Android 船坞滚动适配与当前源码不匹配（缺少 Dock 或 DOCK_SCROLL），已跳过')
+    if dock is None:
+        _warn(module, 'Android 船坞滚动适配与当前源码不匹配（缺少 Dock），已跳过')
         return
     if getattr(dock, '_android_dock_scroll_adapter', False):
         return
 
-    def ensure_top(self):
-        try:
-            return force_top(self, module, scroll)
-        except Exception as error:
-            # 回顶失败不能打断上游流程；记为未对齐，让随后的扫描放弃本次选船。
-            module.logger.warning(f'[船坞] 强制滚到顶部失败: {error}')
-            ALIGNMENT.update(ok=False, offset=None, time=time.monotonic())
-            return False
-
     def wrap(original):
-        signature = inspect.signature(original)
-
         @functools.wraps(original)
         def setter(self, *args, **kwargs):
             result = original(self, *args, **kwargs)
-            try:
-                bound = signature.bind(self, *args, **kwargs)
-                bound.apply_defaults()
-                wait_loading = bound.arguments.get('wait_loading', True)
-            except TypeError:
-                wait_loading = True
-            # wait_loading=False 是连续设置中的一步，等这一批最后一次设置再回顶，避免重复拖动。
-            if wait_loading:
-                ensure_top(self)
+            if SELECTION['main'] is self:
+                SELECTION['pending'] = True
             return result
         return setter
 
@@ -209,21 +249,14 @@ def patch_dock(module):
             _warn(module, f'Android 船坞滚动适配跳过 {name}：当前源码没有此方法')
             continue
         setattr(dock, name, wrap(original))
-    dock._android_dock_ensure_top = ensure_top
     dock._android_dock_scroll_adapter = True
 
 
-def misaligned_recently(now=None):
-    """最近一次核对未对齐且仍在有效期内 / The latest check failed and is still recent."""
-    now = time.monotonic() if now is None else now
-    return not ALIGNMENT['ok'] and now - ALIGNMENT['time'] <= GATE_SECONDS
-
-
 def patch_scanner(module):
-    """未对齐时让 ShipScanner 扫描返回空结果；不平移网格，DockScanner 内部扫描器除外，可重复调用。
+    """选船扫描前按需回顶；未对齐时本次选船的扫描返回空结果。DockScanner 内部扫描器除外，可重复调用。
 
-    Makes ShipScanner scans return nothing while misaligned, without moving any grid; DockScanner's
-    inner scanner is exempt; idempotent.
+    Scrolls before pick scans when needed and returns nothing while misaligned; DockScanner's inner
+    scanner is exempt; idempotent.
     """
     scanner_cls = getattr(module, 'ShipScanner', None)
     if scanner_cls is None or not callable(getattr(scanner_cls, 'scan', None)):
@@ -231,16 +264,19 @@ def patch_scanner(module):
         return
     if getattr(scanner_cls, '_android_dock_align_adapter', False):
         return
-    logger = getattr(module, 'logger', None)
     original_scan = scanner_cls.scan
 
     @functools.wraps(original_scan)
     def scan(self, image, *args, **kwargs):
-        if not getattr(self, '_android_no_align', False) and misaligned_recently():
-            if logger is not None:
-                logger.warning(f'[船坞] 卡片未对齐（偏移 {ALIGNMENT["offset"]} px），跳过本次识别')
+        if getattr(self, '_android_no_align', False) or SELECTION['main'] is None or SELECTION['busy']:
+            return original_scan(self, image, *args, **kwargs)
+        main = SELECTION['main']
+        if not align_before_scan(module):
+            module.logger.warning(f'[船坞] 卡片未对齐（偏移 {SELECTION["offset"]} px），跳过本次识别')
             return []
-        return original_scan(self, image, *args, **kwargs)
+        # 回顶后用新画面识别 / Use the fresh frame after scrolling.
+        fresh = getattr(getattr(main, 'device', None), 'image', None)
+        return original_scan(self, fresh if fresh is not None else image, *args, **kwargs)
 
     scanner_cls.scan = scan
     scanner_cls._android_dock_align_adapter = True
@@ -253,7 +289,7 @@ def patch_scanner(module):
             init(self, *args, **kwargs)
             inner = getattr(self, 'scanner', None)
             if inner is not None:
-                # 跨页扫描自己按空白行重新定位，不受回顶核对影响。
+                # 跨页扫描自己按空白行重新定位，不参与选船回顶。
                 inner._android_no_align = True
         dock_scanner.__init__ = dock_scanner_init
 
@@ -261,10 +297,13 @@ def patch_scanner(module):
 def patch_ap_module(module):
     """按模块名接线 / Patches by module name."""
     name = getattr(module, '__name__', '')
-    if name == SCANNER_TARGET or hasattr(module, 'ShipScanner'):
+    if name == SCANNER_TARGET or (not name and hasattr(module, 'ShipScanner')):
         patch_scanner(module)
-    if name == DOCK_TARGET or (hasattr(module, 'Dock') and hasattr(module, 'DOCK_SCROLL')):
+    if name == DOCK_TARGET or (not name and hasattr(module, 'Dock')):
         patch_dock(module)
+    for target, (owner, method) in PICKERS.items():
+        if name == target or (not name and hasattr(module, owner)):
+            patch_picker(module, owner, method)
 
 
 class _Loader(importlib.abc.Loader):
@@ -282,7 +321,7 @@ class _Loader(importlib.abc.Loader):
 
 
 class _Finder(importlib.abc.MetaPathFinder):
-    """只拦截船坞与扫描模块。 / Intercepts only the dock and scanner modules."""
+    """只拦截船坞、扫描与选船模块。 / Intercepts only the dock, scanner and picking modules."""
 
     _android_dock_scroll_adapter = True
 
@@ -296,9 +335,9 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 
 def install():
-    """延迟接入船坞回顶；已导入时立即接线，重复安装无副作用。
+    """延迟接入选船前回顶；已导入时立即接线，重复安装无副作用。
 
-    Lazily connects the dock force-to-top, patching already imported modules idempotently.
+    Lazily connects the force-to-top before picking, patching already imported modules idempotently.
     """
     for target in TARGETS:
         module = sys.modules.get(target)
