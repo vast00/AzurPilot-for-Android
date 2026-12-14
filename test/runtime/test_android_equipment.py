@@ -113,6 +113,7 @@ class EquipmentAdapterTest(unittest.TestCase):
             'android_capture',
             'android_ntp',
             'android_config_compat',
+            'android_dock_scroll',
         )
         mocks = {name: Mock() for name in names}
         with patch.dict(sys.modules, mocks):

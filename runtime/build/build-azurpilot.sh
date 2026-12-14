@@ -146,7 +146,8 @@ for overlay in \
     android_app_launch.py \
     android_touch.py \
     android_device.py \
-    android_config_compat.py; do
+    android_config_compat.py \
+    android_dock_scroll.py; do
     install -m 0644 "$REPO_ROOT/runtime/overlays/$overlay" "$VENV_SITE_PACKAGES/$overlay"
 done
 
