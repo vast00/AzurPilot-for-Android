@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    简体中文就是默认资源（values/）。这里只放一条，让资源表带上 zh 限定符：
+    系统按「应用语言 + 系统语言」挑语言时只认带限定符的资源，没有 zh 的话，
+    应用语言设成简体中文、系统语言是英文时会挑中 values-en，Kotlin 侧的通知、
+    小组件等文字就会变成英文。其余字符串全部回落到默认的简体中文。
+
+    Simplified Chinese is the default resource set (values/). This single entry only gives the
+    resource table a zh qualifier: Android picks the language from the app + system locale list
+    among qualified resources only, so without zh an app set to Simplified Chinese on an English
+    system resolves to values-en and Kotlin-side text (notification, widgets) turns English.
+    Every other string falls back to the default Simplified Chinese.
+-->
+<resources>
+    <string name="notification_host_title">AzurPilot 运行环境守护中</string>
+</resources>
