@@ -6,12 +6,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
-import android.app.LocaleManager
 import android.content.Intent
-import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
-import android.os.LocaleList
 import android.os.PowerManager
 import com.azurpilot.ghio.MainActivity
 import com.azurpilot.ghio.R
@@ -100,37 +97,17 @@ class HostService : Service() {
         put("target", HostSnapshotReader.str(snapshot, "target"))
     }
 
-    /**
-     * 按应用语言取文字的上下文。系统有时只把应用语言套到子进程，主进程仍按系统语言（例如英文）解析，
-     * 通知就会变成英文；这里显式用应用语言建一份配置。未设应用语言时沿用当前上下文。
-     *
-     * A context resolving text in the app language. The system sometimes applies the per-app
-     * language only to child processes and leaves the main process on the system language (e.g.
-     * English), turning the notification English; build a configuration with the app language
-     * explicitly. Without a per-app language the current context is kept.
-     */
-    private fun localized(): Context {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return this
-        val app = runCatching { getSystemService(LocaleManager::class.java).applicationLocales }.getOrNull()
-        if (app == null || app.isEmpty) return this
-        val configuration = Configuration(resources.configuration).apply { setLocales(LocaleList(app.get(0))) }
-        return createConfigurationContext(configuration)
-    }
-
     private fun buildNotification(actions: RunnerActions): Notification {
-        val text = localized()
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
-        val content = text.getString(
-            when {
-                actions.running -> R.string.notification_content_running
-                actions.primary && actions.deviceReady -> R.string.notification_content_primary_ready
-                actions.primary -> R.string.notification_content_primary_waiting
-                else -> R.string.notification_content_runtime
-            },
-        )
+        val content = when {
+            actions.running -> "调度器运行中"
+            actions.primary && actions.deviceReady -> "主屏 16:9 · 无障碍已连接"
+            actions.primary -> "主屏模式：请先开启无障碍服务"
+            else -> "正在管理本机运行环境"
+        }
         val builder = Notification.Builder(this, CHANNEL_ID).setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(text.getString(R.string.notification_host_title)).setContentText(content).setOngoing(true)
+            .setContentTitle("AzurPilot 运行环境守护中").setContentText(content).setOngoing(true)
             .setContentIntent(open)
             .setCategory(Notification.CATEGORY_STATUS)
             .setOnlyAlertOnce(true)
@@ -148,14 +125,14 @@ class HostService : Service() {
             val stopRunner = PendingIntent.getService(
                 this, 3, Intent(this, javaClass).setAction(ACTION_STOP_RUNNER), PendingIntent.FLAG_IMMUTABLE,
             )
-            builder.addAction(Notification.Action.Builder(null, text.getString(R.string.notification_runner_stop), stopRunner).build())
+            builder.addAction(Notification.Action.Builder(null, "停止运行", stopRunner).build())
         } else if (actions.primary && actions.canStart) {
             val start = PendingIntent.getService(
                 this, 2, Intent(this, javaClass).setAction(ACTION_START_PRIMARY), PendingIntent.FLAG_IMMUTABLE,
             )
-            builder.addAction(Notification.Action.Builder(null, text.getString(R.string.notification_runner_start), start).build())
+            builder.addAction(Notification.Action.Builder(null, "开始运行", start).build())
         }
-        builder.addAction(Notification.Action.Builder(null, text.getString(R.string.notification_runtime_stop), stop).build())
+        builder.addAction(Notification.Action.Builder(null, "停止运行环境", stop).build())
         return builder.build()
     }
 

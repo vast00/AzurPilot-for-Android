@@ -105,12 +105,7 @@ class ApplicationHost : Application() {
                         borderManager = get(),
                         screenSaverManager = get(),
                     ) { method, _ ->
-                        // 调度启停要带上当前连接目标，否则 Core 会当成目标已切换而拒绝。
-                        // Scheduler start/stop must carry the current target, or Core rejects it.
-                        val args = kotlinx.serialization.json.buildJsonObject {
-                            put("target", kotlinx.serialization.json.JsonPrimitive(HostSnapshotReader.str(core.view.value, "target")))
-                        }
-                        applicationScope.launch { runCatching { core.submit(method, args).await() } }
+                        applicationScope.launch { runCatching { core.submit(method).await() } }
                     }
                 }
             })

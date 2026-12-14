@@ -1,7 +1,6 @@
 package com.azurpilot.ghio.core
 
 import android.content.Context
-import com.azurpilot.ghio.R
 import com.azurpilot.ghio.core.auth.AppLockManager
 import com.azurpilot.ghio.core.communication.*
 import com.azurpilot.ghio.core.config.AzurPilotConfigImport
@@ -1013,7 +1012,7 @@ class Core(
         // 改分辨率要走特权进程；主屏模式不会自动选后端，这里挑一个已授权的。
         // The switch needs the privileged process; primary mode never picks a backend, so pick a granted one.
         grantedBackend()?.let(device::selectBackend)
-        check(device.preparePrimaryRun()) { context.getString(R.string.primary_resolution_required) }
+        check(device.preparePrimaryRun()) { "无法自动切换主屏分辨率。请在「设置 → 运行与安全」激活内置 Shizuku 后重试，或手动设为 16:9。" }
     }
 
     /**

@@ -6,7 +6,6 @@ import android.os.SystemClock
 import com.azurpilot.ghio.coredevice.bridge.InputControlUtils
 import com.azurpilot.ghio.coredevice.bridge.NativeBridgeLib
 import com.azurpilot.ghio.coredevice.virtualdisplay.internal.ActivityUtils.GameLaunchResult
-import com.azurpilot.ghio.domain.EquipmentCode
 import com.azurpilot.ghio.third.FakeContext
 import com.azurpilot.ghio.third.Ln
 import org.json.JSONException
@@ -120,6 +119,17 @@ object BridgeServer {
     private const val DEFAULT_SWIPE_MS = 500L
     private const val JOIN_AFTER_KILL_MS = 1000L
 
+    /**
+     * 装备码文本上限，远小于协议行上限，限制逐键输入和剪贴板输出量。
+     *
+     * Equipment-code text cap, below the line cap, bounding key input and clipboard output.
+     */
+    private const val MAX_EQUIPMENT_CODE_LENGTH = 4096
+    private val EQUIPMENT_CODE_PATTERN = Regex("[A-Za-z0-9+/]+={0,2}")
+
+    private fun validEquipmentCode(code: String): Boolean =
+        code.isNotEmpty() && code.length <= MAX_EQUIPMENT_CODE_LENGTH && EQUIPMENT_CODE_PATTERN.matches(code)
+
     private fun readClipboardAsShell(): String? {
         if (!NativeBridgeLib.LOADED) return null
         val sdk = android.os.Build.VERSION.SDK_INT
@@ -139,7 +149,7 @@ object BridgeServer {
         }
         for (cmd in arrayOf(arrayOf("/system/bin/cmd", "clipboard", "get"), serviceArgs)) {
             val out = runCatching { NativeBridgeLib.execAsShell(cmd, 2000) }.getOrNull() ?: continue
-            ClipboardParcelParser.extractFromClipboardOutput(out, EquipmentCode.MAX_LENGTH)?.let { return it }
+            ClipboardParcelParser.extractFromClipboardOutput(out, MAX_EQUIPMENT_CODE_LENGTH)?.let { return it }
         }
         return null
     }
@@ -161,12 +171,9 @@ object BridgeServer {
                 ?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)
                 ?.text
-                // 不先复制无界 CharSequence，避免把大剪贴板转换为协议响应。
-                // Never copy an unbounded CharSequence into the protocol response.
-                ?.takeIf { it.length <= EquipmentCode.MAX_LENGTH }
                 ?.toString()
                 ?.trim()
-            raw?.takeIf(EquipmentCode::isValid)
+            raw?.takeIf(::validEquipmentCode)
         }
         reply(JSONObject().put("ok", true).put("code", code ?: JSONObject.NULL))
     }
@@ -183,7 +190,7 @@ object BridgeServer {
             return@synchronized
         }
         val code = request.optString("code", "").trim()
-        if (!EquipmentCode.isValid(code)) {
+        if (!validEquipmentCode(code)) {
             reply(JSONObject().put("ok", false).put("error", "invalid equipment code"))
             return@synchronized
         }
@@ -440,10 +447,7 @@ object BridgeServer {
                     val flags = JSONObject().put("inputText", true)
                         .put("appFocus", true)
                         .put("appStart", true)
-                        // 装备码输入只能落在虚拟屏上；没有虚拟屏时如实回报不支持，主屏模式由主屏桥回报。
-                        // Equipment input lands only on the virtual display; report it unsupported without
-                        // one, and let the primary-display bridge report it in primary mode.
-                        .put("equipmentCode", VirtualDisplayManager.getDisplayId() != VirtualDisplayManager.DISPLAY_NONE)
+                        .put("equipmentCode", true)
                         .put("nativeGameResolution", true)
                         .put("sharedMemoryScreencap", SharedFrameServer.isRunning())
                     val names = JSONArray()

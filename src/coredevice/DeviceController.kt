@@ -236,10 +236,9 @@ class DeviceController(private val context: Context, private val scope: Coroutin
                 pts to elapsed
             }
             if (points != null) {
-                val (sx, sy) = primaryTouchScale()
                 val path = Path().apply {
-                    moveTo(points.first().first * sx, points.first().second * sy)
-                    for (i in 1 until points.size) lineTo(points[i].first * sx, points[i].second * sy)
+                    moveTo(points.first().first, points.first().second)
+                    for (i in 1 until points.size) lineTo(points[i].first, points[i].second)
                 }
                 dispatchPrimaryPath(path, duration)
             }
@@ -407,20 +406,8 @@ class DeviceController(private val context: Context, private val scope: Coroutin
         }
     }
     private suspend fun gesture(x1: Int, y1: Int, x2: Int, y2: Int, duration: Long) {
-        val (sx, sy) = primaryTouchScale()
-        val path = Path().apply { moveTo(x1 * sx, y1 * sy); lineTo(x2 * sx, y2 * sy) }
+        val path = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); lineTo(x2.toFloat(), y2.toFloat()) }
         dispatchPrimaryPath(path, duration)
-    }
-
-    /**
-     * 界面按 1280×720 发送主屏触摸；主屏为更高分辨率的横屏时按比例放大，竖屏等其他情况保持原样。
-     * The UI sends primary touches in 1280×720 space; scale them up for a larger landscape display, else keep them.
-     */
-    private fun primaryTouchScale(): Pair<Float, Float> {
-        val real = com.azurpilot.ghio.coredevice.accessibility.PrimaryDisplayDevice.size(context)
-            ?: return 1f to 1f
-        if (real.x <= real.y) return 1f to 1f
-        return real.x.toFloat() / DefaultDisplayConfig.WIDTH to real.y.toFloat() / DefaultDisplayConfig.HEIGHT
     }
 
     private suspend fun dispatchPrimaryPath(path: Path, duration: Long) = withContext(Dispatchers.Main) {

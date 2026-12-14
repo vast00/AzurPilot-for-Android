@@ -50,13 +50,4 @@
     <string name="update_notification_body">AzurPilot %1$s 已發布，點按查看並安裝</string>
     <string name="flutter_ui_error">介面發生錯誤</string>
     <string name="flutter_reload_ui">重新載入介面</string>
-    <string name="notification_runner_start">開始執行</string>
-    <string name="notification_runner_stop">停止執行</string>
-    <string name="notification_runtime_stop">停止執行環境</string>
-    <string name="notification_host_title">AzurPilot 執行環境守護中</string>
-    <string name="notification_content_running">排程器執行中</string>
-    <string name="notification_content_primary_ready">主螢幕 16:9 · 無障礙已連線</string>
-    <string name="notification_content_primary_waiting">主螢幕模式：請先開啟無障礙服務</string>
-    <string name="notification_content_runtime">正在管理本機執行環境</string>
-    <string name="primary_resolution_required">無法自動將主螢幕切換為 16:9。請先授權 Shizuku、內建 ADB 或 Root 後再試，或手動將主螢幕設為 16:9（不低於 1280×720）。</string>
 </resources>

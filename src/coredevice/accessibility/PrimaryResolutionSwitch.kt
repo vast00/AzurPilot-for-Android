@@ -129,8 +129,7 @@ class PrimaryResolutionSwitch(
                 // after an app restart appliedAt is 0, so idle reverts at once.
                 val idle = run.statusKnown && !active && !run.busy &&
                     (sawActive || now - appliedAt > START_GRACE_MS)
-                val runtimeGone = unreachableSince > 0 && now - unreachableSince > UNREACHABLE_MS &&
-                    now - appliedAt > START_GRACE_MS
+                val runtimeGone = unreachableSince > 0 && now - unreachableSince > UNREACHABLE_MS
                 if (idle || runtimeGone) {
                     revert()
                     sawActive = false
