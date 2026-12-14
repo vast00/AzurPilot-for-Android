@@ -258,6 +258,9 @@ class Workspace extends StatefulWidget {
 
 class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   int selected = 0;
+  // 概览任务计划点过的任务，配置页加载后直接打开它的设置页。
+  // The task tapped in the overview's task plan; the config tab opens its settings once loaded.
+  String? _pendingConfigTask;
   bool sidebarExpanded = true;
   bool deviceSidebarExpanded = false;
   StreamSubscription<String>? shortcutSub;
@@ -455,9 +458,10 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     }
   }
 
-  void _selectPage(int index) {
+  void _selectPage(int index, {String? configTask}) {
     setState(() {
       selected = index;
+      _pendingConfigTask = configTask;
       if (index == 3) deviceSidebarExpanded = false;
     });
     _updateOrientation();
@@ -522,9 +526,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             0 => Overview(
               host: host,
               onOpenHostLogs: () => openHostLogViewer(context, host, l10n),
-              onOpenConfig: () => _selectPage(1),
+              onOpenConfig: (task) => _selectPage(1, configTask: task),
             ),
-            1 => Configuration(host: host),
+            1 => Configuration(
+              host: host,
+              initialTask: _pendingConfigTask,
+              onInitialTaskHandled: () => _pendingConfigTask = null,
+            ),
             2 => StatsPage(host: host),
             3 => DevicePage(host: host),
             _ => Management(host: host),

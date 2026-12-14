@@ -113,8 +113,22 @@ Widget _configList(
 /// 配置页：采用 FlClash 原生 `Scaffold` / `generateSection` / `ListItem` 设置架构。
 /// Configuration view styled identically to FlClash settings sections and subpages.
 class Configuration extends StatefulWidget {
-  const Configuration({super.key, required this.host});
+  const Configuration({
+    super.key,
+    required this.host,
+    this.initialTask,
+    this.onInitialTaskHandled,
+  });
   final Host host;
+
+  /// 配置加载后直接打开的任务设置页（来自概览任务计划）；菜单里没有该任务时只停在配置页。
+  /// The task whose settings open once the configuration loads (from the overview's task plan);
+  /// a task missing from the menu leaves the config tab as it is.
+  final String? initialTask;
+
+  /// [initialTask] 已打开或已放弃时回调，调用方据此清除待打开的任务。
+  /// Called once [initialTask] has been opened or dropped, so the caller can clear it.
+  final VoidCallback? onInitialTaskHandled;
 
   @override
   State<Configuration> createState() => _ConfigurationState();
@@ -129,6 +143,7 @@ class _ConfigurationState extends State<Configuration> {
   int generation = 0;
   // 保持 AppBarSearchState 引用稳定，避免 build 重建触发 ScaffoldBar 同步刷新。
   late final fl.AppBarSearchState _searchState;
+  late String? _initialTask = widget.initialTask;
 
   Host get host => widget.host;
 
@@ -187,6 +202,9 @@ class _ConfigurationState extends State<Configuration> {
       // 目标切换时先关闭基于旧配置打开的子页面，再从会话缓存回填（有缓存则秒开，无缓存则置空）。
       if (previousIdentity != null) {
         Navigator.of(context).popUntil((route) => route.isFirst);
+        // 待打开的任务属于旧目标，切换后不再打开。
+        // The pending task belongs to the previous target; drop it.
+        _handleInitialTask();
       }
       setState(() {
         configuration = host.configCache[next];
@@ -198,8 +216,41 @@ class _ConfigurationState extends State<Configuration> {
         // 目标切换会把 searchState 置空并收起搜索栏，同步清空本地过滤词避免新配置仍被旧词过滤。
         if (previousIdentity != null) _query.value = '';
       });
+      _scheduleInitialTask();
     }
     if (host.connected) unawaited(load());
+  }
+
+  void _handleInitialTask() {
+    if (_initialTask == null) return;
+    _initialTask = null;
+    widget.onInitialTaskHandled?.call();
+  }
+
+  /// 配置与 schema 都就绪后，在下一帧打开 [Configuration.initialTask] 的设置页，与点任务行打开的页面相同。
+  /// Once the configuration and schema are ready, opens [Configuration.initialTask]'s settings
+  /// next frame — the same page its task row opens.
+  void _scheduleInitialTask() {
+    if (_initialTask == null || schema == null || configuration == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final task = _initialTask;
+      final loadedConfig = configuration;
+      if (!mounted || task == null || schema == null || loadedConfig == null) {
+        return;
+      }
+      _handleInitialTask();
+      final built = _buildSections(dataMap(loadedConfig['values']));
+      if (!built.sections.any((section) => section.tasks.contains(task))) {
+        return;
+      }
+      unawaited(
+        fl.showNestedExtend<dynamic>(
+          context,
+          props: const p.ExtendProps(forceFull: true),
+          builder: (_) => _taskPage(task, built.toolTasks, loadedConfig),
+        ),
+      );
+    });
   }
 
   Future<void> load() async {
@@ -250,6 +301,7 @@ class _ConfigurationState extends State<Configuration> {
             startup = nextStartup;
             if (startupError != null) error = '$startupError';
           });
+          _scheduleInitialTask();
         }
       }
     } catch (failure) {
@@ -694,6 +746,41 @@ class _ConfigurationState extends State<Configuration> {
     return (sections: sections, toolTasks: toolTasks);
   }
 
+  /// 任务行打开的设置页；概览任务计划直达时复用同一页面。
+  /// The settings page a task row opens; the overview's task plan opens the same page directly.
+  Widget _taskPage(
+    String tk,
+    Set<String> toolTasks,
+    Map<String, dynamic> loadedConfig,
+  ) => tk == 'FleetInfo'
+      ? FleetInfoSubPage(
+          host: host,
+          title: label('Task', tk, tk),
+          initialConfiguration: configuration ?? loadedConfig,
+        )
+      : _TaskSubPage(
+          host: host,
+          taskKey: tk,
+          title: label('Task', tk, tk),
+          isTool: toolTasks.contains(tk),
+          initialConfiguration: configuration ?? loadedConfig,
+          schema: schema,
+          labelOf: label,
+          helpOf: helpOf,
+          optionLabelOf: optionLabel,
+          onConfigurationUpdated: (updated, refreshRow) {
+            final key =
+                '${host.state['target']}/${updated['instance'] ?? host.state['instance']}';
+            host.configCache[key] = updated;
+            if (mounted && identity == key) {
+              // Only the scheduler switch changes the task row.
+              // Other edits just update the next route's snapshot.
+              configuration = updated;
+              if (refreshRow) setState(() {});
+            }
+          },
+        );
+
   Future<void> _setStartup(bool enabled) async {
     if (savingStartup || !host.connected) return;
     final key = identity!;
@@ -932,34 +1019,7 @@ class _ConfigurationState extends State<Configuration> {
                         ),
                       )
                     : null,
-                builder: (_) => tk == 'FleetInfo'
-                    ? FleetInfoSubPage(
-                        host: host,
-                        title: label('Task', tk, tk),
-                        initialConfiguration: configuration ?? loadedConfig,
-                      )
-                    : _TaskSubPage(
-                        host: host,
-                        taskKey: tk,
-                        title: label('Task', tk, tk),
-                        isTool: toolTasks.contains(tk),
-                        initialConfiguration: configuration ?? loadedConfig,
-                        schema: schema,
-                        labelOf: label,
-                        helpOf: helpOf,
-                        optionLabelOf: optionLabel,
-                        onConfigurationUpdated: (updated, refreshRow) {
-                          final key =
-                              '${host.state['target']}/${updated['instance'] ?? host.state['instance']}';
-                          host.configCache[key] = updated;
-                          if (mounted && identity == key) {
-                            // Only the scheduler switch changes the task row.
-                            // Other edits just update the next route's snapshot.
-                            configuration = updated;
-                            if (refreshRow) setState(() {});
-                          }
-                        },
-                      ),
+                builder: (_) => _taskPage(tk, toolTasks, loadedConfig),
               );
             },
           ),

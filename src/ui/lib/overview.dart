@@ -17,7 +17,7 @@ import 'press_buttons.dart';
 import 'runtime_install.dart';
 import 'widgets.dart';
 
-/// 概览主页：精简 FlClash Hero 状态卡、资源概览、中文任务计划（仅跳转配置）与彩色定高实时日志。
+/// 概览主页：精简 FlClash Hero 状态卡、资源概览、中文任务计划（跳转该任务的配置）与彩色定高实时日志。
 class Overview extends StatefulWidget {
   const Overview({
     super.key,
@@ -27,7 +27,10 @@ class Overview extends StatefulWidget {
   });
   final Host host;
   final VoidCallback? onOpenHostLogs;
-  final VoidCallback? onOpenConfig;
+
+  /// 打开配置页并直达该任务的设置；任务没有设置页时停在配置页。
+  /// Opens the config tab at this task's settings; stays on the config tab when the task has none.
+  final ValueChanged<String>? onOpenConfig;
 
   @override
   State<Overview> createState() => _OverviewState();
@@ -862,7 +865,11 @@ class _OverviewState extends State<Overview> {
                       p.PressSurface(
                         fill: const Color(0x00000000),
                         shape: p.AppShape.all(16),
-                        onPressed: widget.onOpenConfig,
+                        onPressed: widget.onOpenConfig == null
+                            ? null
+                            : () => widget.onOpenConfig!(
+                                '${task['name'] ?? ''}'.trim(),
+                              ),
                         childFills: true,
                         child: p.ListRow(
                           padding: const EdgeInsets.symmetric(
