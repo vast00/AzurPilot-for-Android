@@ -23,6 +23,43 @@ private fun Project.versionGitWorkingDir(): File {
     }
 }
 
+/**
+ * 上游 CI 只在这些路径变化时前进 APK 版本（.github/workflows/rootfs.yml），否则沿用上一发布版本。
+ *
+ * The paths whose changes make upstream CI advance the APK version (.github/workflows/rootfs.yml);
+ * otherwise it keeps the previous release version.
+ */
+private val APP_VERSION_PATHS = listOf(
+    ":/app", ":/flutter_ui", ":/src", ":/tools/build/android", ":/.github/workflows/rootfs.yml",
+)
+
+/**
+ * 派生仓（fork）版本取自上游：设置 `azurpilot.upstreamRef` 后，取 HEAD 与该引用的合并基点，
+ * 再取基点上最后一个改动应用输入（[APP_VERSION_PATHS]）的提交，与上游 CI 发布 APK 时用的提交
+ * 一致。未设置时（上游自身）照旧用 HEAD。fork 自己的提交与合并不改版本。
+ *
+ * Fork builds take their version from upstream: with `azurpilot.upstreamRef` set, use the merge
+ * base of HEAD and that ref, then the last commit at that base touching the app inputs
+ * ([APP_VERSION_PATHS]) — the commit upstream CI versions its published APK from. Without the
+ * property (upstream itself) HEAD is used as before, so the fork's own commits and merges never
+ * change the version.
+ */
+private fun Project.versionRev(workingDir: File): String {
+    val ref = (findProperty("azurpilot.upstreamRef") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return "HEAD"
+    fun git(vararg args: String) = providers.exec {
+        workingDir(workingDir)
+        commandLine("git", *args)
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim()
+    val base = git("merge-base", "HEAD", ref)
+    check(base.matches(Regex("[0-9a-f]{40}"))) {
+        "azurpilot.upstreamRef=$ref is not available; fetch upstream (git fetch origin) or set " +
+            "APP_VERSION_NAME/APP_VERSION_CODE. / 找不到上游引用 $ref，请先 git fetch 上游或显式设置版本环境变量"
+    }
+    return git("log", "-1", "--format=%H", base, "--", *APP_VERSION_PATHS.toTypedArray()).ifEmpty { base }
+}
+
 private fun Project.gitCommitTime(workingDir: File, rev: String): Long = providers.exec {
     workingDir(workingDir)
     commandLine("git", "log", "-1", "--format=%ct", rev)
@@ -41,7 +78,8 @@ internal fun Project.gitVersionCode(): Int {
     System.getenv("APP_VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }?.let {
         return it.toInt().also { code -> require(code > 0) { "APP_VERSION_CODE must be positive" } }
     }
-    val own = gitCommitTime(versionGitWorkingDir(), "HEAD")
+    val workingDir = versionGitWorkingDir()
+    val own = gitCommitTime(workingDir, versionRev(workingDir))
     return own.toInt()
 }
 
@@ -65,9 +103,11 @@ private const val VERSION_SCHEME_START_COUNT = 303L
  */
 internal fun Project.gitVersionName(): String {
     System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    val workingDir = versionGitWorkingDir()
+    val rev = versionRev(workingDir)
     val commits = providers.exec {
-        workingDir(versionGitWorkingDir())
-        commandLine("git", "rev-list", "--count", "HEAD")
+        workingDir(workingDir)
+        commandLine("git", "rev-list", "--count", rev)
         isIgnoreExitValue = true
     }.standardOutput.asText.get().trim().toLongOrNull() ?: 0L
     val x = (commits - VERSION_SCHEME_START_COUNT).coerceAtLeast(0L)
