@@ -4,6 +4,7 @@ Routes primary-display accessibility capture, gestures, and app lifecycle over `
 """
 
 from functools import cached_property, wraps
+import inspect
 import json
 import os
 import socket
@@ -13,6 +14,12 @@ SOCKET_ENV = 'AZURPILOT_PRIMARY_SOCKET'
 LOCAL_VIRTUAL_BRIDGE = '127.0.0.1:22301'
 WIDTH, HEIGHT, CHANNELS = 1280, 720, 3
 MAX_REPLY_LINE = 4096
+# 主屏模式下改由主屏桥处理的特权桥请求 / Privileged-bridge requests served by the primary bridge.
+PRIMARY_BRIDGE_CALLS = ('ping', 'equipment_code_input')
+# 仍走特权桥、但特权服务缺席时只算普通失败的请求 / Still privileged, failing softly when absent.
+PRIVILEGED_OPTIONAL_CALLS = ('equipment_code_read',)
+# Android 主屏的 displayId（Display.DEFAULT_DISPLAY）/ displayId of the Android primary display.
+PRIMARY_DISPLAY_ID = 0
 
 
 class PrimaryDisplayError(Exception):
@@ -142,4 +149,63 @@ def patch_ap_module(module):
             'stderr': 'Shell is unavailable in primary display mode',
         },
     )
+
+    def android_drag_hold(self, p1, p2, duration=0.35, hold=0.5):
+        """拖到终点后停住再松手，避免惯性；只供需要精确停位的拖动使用，普通滑动不变。
+
+        Drags and holds at the end before release to avoid a fling; used only where a precise
+        stop matters, leaving ordinary swipes unchanged.
+        """
+        if not self._android_primary_display:
+            return self.drag(p1, p2, segments=1, shake=(0, 0), point_random=(0, 0, 0, 0),
+                             shake_random=(0, 0, 0, 0), swipe_duration=duration, hold_duration=hold,
+                             name='DRAG_HOLD')
+        ms = max(1, int(duration * 1000))
+        hold_ms = max(0, int(hold * 1000))
+        device_call('drag', package=self.package, x1=int(p1[0]), y1=int(p1[1]),
+                    x2=int(p2[0]), y2=int(p2[1]), duration=ms, hold=hold_ms,
+                    timeout=max(10, (ms + hold_ms) / 1000 + 5))
+
+    backend.android_drag_hold = android_drag_hold
+
+    original_call_ok = backend._azurpilot_android_call_ok
+
+    @wraps(original_call_ok)
+    def call_ok(self, payload, frame=None):
+        method = payload.get('method') if isinstance(payload, dict) else None
+        if method not in PRIMARY_BRIDGE_CALLS + PRIVILEGED_OPTIONAL_CALLS or not self._android_primary_display:
+            return original_call_ok(self, payload, frame)
+        if method in PRIMARY_BRIDGE_CALLS:
+            # 能力协商与装备码输入在主屏桥完成，特权虚拟屏桥没有虚拟屏时做不了。
+            fields = {key: value for key, value in payload.items() if key != 'method'}
+            return device_call(method, package=self.package, **fields)[0]
+        from module.exception import RequestHumanTakeover, ScriptError
+
+        try:
+            # 剪贴板只有特权进程能在后台读到；主屏模式下特权服务可选，不可用时按普通失败处理。
+            return original_call_ok(self, payload, frame)
+        except RequestHumanTakeover as error:
+            raise ScriptError('Clipboard read needs the built-in Shizuku service') from error
+
+    backend._azurpilot_android_call_ok = call_ok
+
+    # 新版上游等待装备码预览时会读虚拟屏 displayId 并经 shell 补发回车；主屏桥的 ping 没有
+    # displayId，原实现会抛 ScriptError。主屏模式下返回主屏 displayId，补发的回车随 shell 一起
+    # 成为空操作（主屏桥的装备码输入已自行提交）。旧版上游没有这条路径，不受影响。
+    # Newer upstream reads the virtual displayId while waiting for the equipment preview and
+    # resends Enter over shell; the primary bridge's ping has no displayId, so the original would
+    # raise ScriptError. In primary mode this returns the primary displayId and the resent Enter is a
+    # no-op along with shell (the primary bridge's code input already submits). Older upstream
+    # never takes this path.
+    original_display_id = inspect.getattr_static(backend, 'azurpilot_android_display_id', None)
+    if original_display_id is not None:
+        def display_id(self):
+            if self._android_primary_display:
+                return PRIMARY_DISPLAY_ID
+            if hasattr(original_display_id, '__get__'):
+                return original_display_id.__get__(self, type(self))
+            return original_display_id
+
+        backend.azurpilot_android_display_id = property(display_id)
+
     backend._android_primary_adapter = True
