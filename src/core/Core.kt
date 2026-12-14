@@ -1,6 +1,7 @@
 package com.azurpilot.ghio.core
 
 import android.content.Context
+import com.azurpilot.ghio.R
 import com.azurpilot.ghio.core.auth.AppLockManager
 import com.azurpilot.ghio.core.communication.*
 import com.azurpilot.ghio.core.config.AzurPilotConfigImport
@@ -13,6 +14,7 @@ import com.azurpilot.ghio.coredevice.DeviceController
 import com.azurpilot.ghio.coredevice.DeviceMode
 import com.azurpilot.ghio.coredevice.GameLaunchStatus
 import com.azurpilot.ghio.coredevice.accessibility.AccessibilityHelperService
+import com.azurpilot.ghio.coredevice.accessibility.PrimaryResolutionSwitch
 import com.azurpilot.ghio.coredevice.privileged.EmbeddedAdbManager
 import com.azurpilot.ghio.coredevice.privileged.RemoteAccessCoordinator
 import com.azurpilot.ghio.coreml.ModelService
@@ -34,6 +36,12 @@ import kotlinx.serialization.json.*
  */
 private const val UPDATE_CHECK_INTERVAL_MS = 10 * 60_000L
 
+/** 进程恢复时等待运行环境连上的上限。 / How long a process restore waits for the runtime connection. */
+private const val RESTORE_CONNECT_TIMEOUT_MS = 3 * 60_000L
+
+/** 进程恢复时主屏模式等待无障碍连上的上限。 / How long a primary-mode restore waits for accessibility. */
+private const val RESTORE_ACCESSIBILITY_TIMEOUT_MS = 15_000L
+
 /**
  * 唯一应用协调入口。GUI、设备与 ML 不能自行启动 Runtime 或修改 AP 配置。
  * Sole application coordinator. GUI, devices, and ML do not independently start runtimes or modify AP settings.
@@ -54,12 +62,29 @@ class Core(
     private val logWriter: AppLogWriter,
     private val keepAlive: KeepAliveManager,
     val appLock: AppLockManager,
+    private val restorer: RuntimeRestorer,
 ) {
     private val targetMutex = Mutex()
     private val operationMutex = Mutex()
     private val deviceAutoMutex = Mutex()
     private val _view = MutableStateFlow<JsonObject>(buildJsonObject { put("loaded", false) })
     val view = _view.asStateFlow()
+
+    /**
+     * 从快照换算的调度活动，供分辨率撤回与进程恢复使用；只有连上运行时并拿到概览才算已确认。
+     * Scheduler activity derived from the snapshot for resolution revert and process restoration;
+     * it is confirmed only once connected with an overview.
+     */
+    private val runActivity: StateFlow<PrimaryResolutionSwitch.RunActivity> = view.map { snapshot ->
+        val reachable = HostSnapshotReader.str(snapshot, "connection") == "connected"
+        val status = HostSnapshotReader.str(HostSnapshotReader.overview(snapshot), "status")
+        PrimaryResolutionSwitch.RunActivity(
+            statusKnown = reachable && status != null && !HostSnapshotReader.bool(snapshot, "overviewLoading"),
+            active = status == "running" || status == "starting",
+            busy = HostSnapshotReader.bool(snapshot, "busy"),
+            reachable = reachable,
+        )
+    }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, PrimaryResolutionSwitch.RunActivity())
     private val publishRequests = MutableSharedFlow<Unit>(
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -86,6 +111,9 @@ class Core(
     /** 首启只加载宿主配置和连接目标，远程目标不会启动本机 Runtime、ML 或设备。 / Startup loads host settings and connects targets; remote targets never start local services. */
     @OptIn(FlowPreview::class)
     suspend fun start() {
+        // 先读上个进程留下的调度状态，再开始记录本进程的，顺序不能反。
+        // Read the previous process's scheduler state before recording this one's; order matters.
+        val schedulerWasRunning = withContext(Dispatchers.IO) { restorer.previousSchedulerRunning() }
         try {
             preferences.load()
             loaded = true
@@ -106,11 +134,25 @@ class Core(
             device.configureDisplay(normalized.vdWidth, normalized.vdHeight, normalized.vdDpi, normalized.vdFps)
             val willAutoStartLocal = normalized.local && manager.installer.installed
             autoStarting = willAutoStartLocal
+            val restorePlan = withContext(Dispatchers.IO) {
+                restorer.plan(
+                    wanted = willAutoStartLocal,
+                    schedulerWasRunning = schedulerWasRunning,
+                    oobeCompleted = normalized.oobeCompleted,
+                    remoteClientMode = !normalized.local,
+                    installed = manager.installer.installed,
+                )
+            }
             activate(normalized, persist = normalized != initial, connect = !willAutoStartLocal)
             if (willAutoStartLocal) {
                 scope.launch {
                     try {
                         startLocalRuntime()
+                        // 上个进程被系统杀掉时调度器在跑：运行环境起来后按原样续跑调度器。
+                        // The system killed the previous process mid-run: resume the scheduler once the runtime is up.
+                        if (restorePlan == RuntimeRestorer.RestorePlan.SESSION_AND_ENVIRONMENT) {
+                            scope.launch { restoreRunner() }
+                        }
                     } catch (failure: Exception) {
                         notice = failure.message ?: "运行环境启动失败"
                     } finally {
@@ -174,6 +216,16 @@ class Core(
             publish()
             if (event.resync) runCatching { refresh() }
         } }
+        // 只记录已确认的调度状态，进程被杀前的最后一次确认值留给下个进程决定是否恢复。
+        // Record only confirmed scheduler states; the last one before a kill decides restoration next time.
+        scope.launch(Dispatchers.IO) {
+            runActivity.collect { run ->
+                if (run.statusKnown && !run.busy) restorer.recordSchedulerRunning(run.active)
+            }
+        }
+        // 主屏模式为调度临时改过的分辨率在调度停下后撤回。
+        // Revert the primary-display resolution switched for a run once the scheduler stops.
+        device.primaryResolution.watch(runActivity)
         listOf<Flow<*>>(
             runtime.state,
             manager.installer.state,
@@ -336,6 +388,9 @@ class Core(
                 }
             }
             "stopRuntime" -> operationMutex.withLock {
+                // 主动停止运行环境后调度器随之停下，进程之后被杀也不再恢复。
+                // A deliberate runtime stop stops the scheduler too; a later kill must not restore it.
+                if (preferences.state.value.local) withContext(Dispatchers.IO) { restorer.recordSchedulerRunning(false) }
                 if (preferences.state.value.local) communication.disconnect()
                 manager.stop(); withContext(Dispatchers.IO) { models.stop() }
                 // 主动停止后不再保留上一次的启动失败原因。
@@ -355,6 +410,7 @@ class Core(
                 }
                 if (method == "startRunner" && preferences.state.value.local) {
                     check(device.state.value.ready) { "设备未就绪，请先完成授权" }
+                    if (device.state.value.mode == DeviceMode.ACCESSIBILITY) preparePrimaryRun()
                 }
                 val selected = requireNotNull(instance) { "请先选择 AP 实例" }
                 communication.request(if (method == "startRunner") "scheduler.start" else "scheduler.stop", buildJsonObject { put("instance", selected) })
@@ -901,14 +957,7 @@ class Core(
         if (device.state.value.ready && (preferredMode == null || device.state.value.mode == mode)) return@withLock
         when (mode) {
             DeviceMode.VIRTUAL_DISPLAY -> {
-                val configured = runCatching { RemoteBackend.valueOf(preferences.state.value.privilege) }
-                    .getOrDefault(RemoteBackend.SHIZUKU)
-                var backend: RemoteBackend? = when {
-                    RemoteAccessCoordinator.isGranted(configured) -> configured
-                    RemoteAccessCoordinator.isGranted(RemoteBackend.SHIZUKU) || EmbeddedAdbManager.isReady -> RemoteBackend.SHIZUKU
-                    RemoteAccessCoordinator.isGranted(RemoteBackend.ROOT) -> RemoteBackend.ROOT
-                    else -> null
-                }
+                var backend: RemoteBackend? = grantedBackend()
                 if (backend == null && autoRequestPrivilege) {
                     if (RemoteAccessCoordinator.isAvailable(RemoteBackend.SHIZUKU) &&
                         withContext(Dispatchers.Main) { RemoteAccessCoordinator.request(RemoteBackend.SHIZUKU) }
@@ -935,6 +984,71 @@ class Core(
                 }
             }
         }
+    }
+
+    /**
+     * 已授权的特权后端：优先配置的那个，其次 Shizuku / 内置 ADB，再次 Root；都没有时返回 null。
+     * The granted privileged backend: the configured one first, then Shizuku / embedded ADB, then Root; null when none.
+     */
+    private fun grantedBackend(): RemoteBackend? {
+        val configured = runCatching { RemoteBackend.valueOf(preferences.state.value.privilege) }
+            .getOrDefault(RemoteBackend.SHIZUKU)
+        return when {
+            RemoteAccessCoordinator.isGranted(configured) -> configured
+            RemoteAccessCoordinator.isGranted(RemoteBackend.SHIZUKU) || EmbeddedAdbManager.isReady -> RemoteBackend.SHIZUKU
+            RemoteAccessCoordinator.isGranted(RemoteBackend.ROOT) -> RemoteBackend.ROOT
+            else -> null
+        }
+    }
+
+    /**
+     * 主屏模式启动调度前准备环境：非 16:9 主屏经特权进程临时改成 16:9（调度停下后撤回），
+     * 再把游戏切回前台，首个任务才不会把它当成未运行而重启。
+     *
+     * Prepares a primary-mode run: a non-16:9 display is temporarily forced to 16:9 through the
+     * privileged process (reverted once the scheduler stops), then the game is brought to the
+     * front so the first task does not mistake it for not running and restart it.
+     */
+    private suspend fun preparePrimaryRun() {
+        // 改分辨率要走特权进程；主屏模式不会自动选后端，这里挑一个已授权的。
+        // The switch needs the privileged process; primary mode never picks a backend, so pick a granted one.
+        grantedBackend()?.let(device::selectBackend)
+        check(device.preparePrimaryRun()) { context.getString(R.string.primary_resolution_required) }
+    }
+
+    /**
+     * 进程被系统杀掉后续跑调度器：等运行环境连上并加载实例，主屏模式再等无障碍连上，
+     * 然后走与界面相同的 `startRunner` 入口（含主屏 16:9 与游戏切前台）。只尝试一次，失败只记日志。
+     *
+     * Resumes the scheduler after the system killed the process: waits for the runtime connection
+     * and instance, and in primary mode for accessibility, then goes through the same `startRunner`
+     * entry as the UI (including 16:9 and the game in front). Tries once; failures only log.
+     */
+    private suspend fun restoreRunner() {
+        val ready = withTimeoutOrNull(RESTORE_CONNECT_TIMEOUT_MS) {
+            view.first { snapshot ->
+                HostSnapshotReader.str(snapshot, "connection") == "connected" &&
+                    !HostSnapshotReader.bool(snapshot, "overviewLoading") &&
+                    HostSnapshotReader.str(snapshot, "instance") != null &&
+                    HostSnapshotReader.overview(snapshot) != null
+            }
+        }
+        if (ready == null) {
+            timber.log.Timber.w("Runner restore skipped: runtime did not connect in time")
+            return
+        }
+        if (HostSnapshotReader.str(HostSnapshotReader.overview(ready), "status") in setOf("running", "starting")) {
+            timber.log.Timber.i("Runner restore skipped: scheduler already running")
+            return
+        }
+        val primary = runCatching { DeviceMode.valueOf(preferences.state.value.deviceMode) }
+            .getOrDefault(DeviceMode.VIRTUAL_DISPLAY) == DeviceMode.ACCESSIBILITY
+        if (primary) {
+            withTimeoutOrNull(RESTORE_ACCESSIBILITY_TIMEOUT_MS) { AccessibilityHelperService.isConnected.first { it } }
+        }
+        timber.log.Timber.i("Restoring the scheduler after a process restart (primary=%s)", primary)
+        runCatching { submit("startRunner", buildJsonObject { put("target", target); put("quiet", true) }).await() }
+            .onFailure { timber.log.Timber.w(it, "Runner restore failed") }
     }
 
     /** 检查本机模式是否已配置可用的特权服务（Shizuku / 内置 ADB / Root / 无障碍）。 */

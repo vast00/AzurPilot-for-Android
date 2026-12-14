@@ -12,6 +12,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.koin.core.context.GlobalContext
 import timber.log.Timber
 
@@ -44,7 +46,7 @@ class AzurPilotWidgetActionReceiver : BroadcastReceiver() {
 
         if (running) {
             scope.launch {
-                runCatching { core.submit("stopRunner").await() }
+                runCatching { core.submit("stopRunner", targetArgs(core)).await() }
                     .onFailure { Timber.w(it, "Widget stopRunner failed") }
                 AzurPilotWidgetUpdater.forceRefresh(context)
             }
@@ -67,11 +69,19 @@ class AzurPilotWidgetActionReceiver : BroadcastReceiver() {
                     core.view.first { HostSnapshotReader.str(it, "connection") == "connected" }
                 }
                 if (HostSnapshotReader.str(core.view.value, "instance") != null) {
-                    core.submit("startRunner").await()
+                    core.submit("startRunner", targetArgs(core)).await()
                 }
             }.onFailure { Timber.w(it, "Widget startRunner failed") }
             AzurPilotWidgetUpdater.forceRefresh(context)
         }
+    }
+
+    /**
+     * 调度启停要求带上当前连接目标，否则 Core 会当成目标已切换而拒绝。
+     * Scheduler start/stop must carry the current target, or Core rejects it as a switched target.
+     */
+    private fun targetArgs(core: Core) = buildJsonObject {
+        put("target", HostSnapshotReader.str(core.view.value, "target"))
     }
 
     companion object {

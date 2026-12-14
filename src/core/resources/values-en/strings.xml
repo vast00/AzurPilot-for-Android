@@ -50,4 +50,8 @@
     <string name="update_notification_body">AzurPilot %1$s is available. Tap to install.</string>
     <string name="flutter_ui_error">Interface error</string>
     <string name="flutter_reload_ui">Reload interface</string>
+    <string name="notification_runner_start">Start</string>
+    <string name="notification_runner_stop">Stop</string>
+    <string name="notification_runtime_stop">Stop runtime</string>
+    <string name="primary_resolution_required">Couldn’t switch the primary screen to 16:9. Grant Shizuku, built-in ADB or Root and try again, or set the primary screen to 16:9 (at least 1280×720) manually.</string>
 </resources>
