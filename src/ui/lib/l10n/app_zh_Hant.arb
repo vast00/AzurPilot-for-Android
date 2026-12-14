@@ -392,7 +392,7 @@
   "virtualDisplaySection": "控制方式",
   "keepAliveSection": "安全與運行",
   "extrasSection": "附加內容",
-  "primaryScreen720pHint": "必須將主螢幕解析度設定為 720P 才可使用主屏模式",
+  "primaryScreen720pHint": "主屏模式支援不低於 720P 的 16:9 主螢幕；其他解析度會在執行期間自動切換為 16:9（需已授權 Shizuku、內建 ADB 或 Root）",
   "updatesMirrorsSection": "軟體更新",
   "ocrEngine": "OCR 引擎",
   "others": "其他",

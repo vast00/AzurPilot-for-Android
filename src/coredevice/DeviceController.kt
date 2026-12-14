@@ -60,9 +60,15 @@ class DeviceController(private val context: Context, private val scope: Coroutin
     val state = _state.asStateFlow()
     @Volatile private var backend = RemoteBackend.SHIZUKU
     private var heartbeat: Job? = null
-    private val primaryBridge = com.azurpilot.ghio.coredevice.accessibility.PrimaryDisplayBridge {
-        state.value.mode == DeviceMode.ACCESSIBILITY && state.value.ready
-    }
+    /**
+     * 主屏模式的 16:9 分辨率切换；调度启动前由宿主准备，调度停下后自行撤回。
+     * Primary-mode 16:9 resolution switch; the host prepares it before a run and it reverts itself afterwards.
+     */
+    val primaryResolution = com.azurpilot.ghio.coredevice.accessibility.PrimaryResolutionSwitch(context, scope)
+    private val primaryBridge = com.azurpilot.ghio.coredevice.accessibility.PrimaryDisplayBridge(
+        primarySelected = { state.value.mode == DeviceMode.ACCESSIBILITY && state.value.ready },
+        ensureResolution = { primaryResolution.prepare() },
+    )
     @Volatile private var vdWidth = DefaultDisplayConfig.WIDTH
     @Volatile private var vdHeight = DefaultDisplayConfig.HEIGHT
     @Volatile private var vdDpi = 0
@@ -85,6 +91,21 @@ class DeviceController(private val context: Context, private val scope: Coroutin
 
     /** 宿主负责授权；设备层只选择已授权连接的执行后端。 / The host owns grants; the device selects its execution backend. */
     fun selectBackend(selected: RemoteBackend) { backend = selected }
+
+    /**
+     * 主屏模式调度启动前准备环境：非 16:9 主屏先切到 16:9，再收起通知栏并把游戏切回前台。
+     * 返回主屏分辨率是否可用；游戏切前台只尽力而为。
+     *
+     * Prepares a primary-mode run: switches a non-16:9 display to 16:9, then collapses the
+     * notification shade and brings the game back to the front. Returns whether the display
+     * resolution is usable; bringing the game forward is best effort.
+     */
+    suspend fun preparePrimaryRun(): Boolean {
+        if (!primaryResolution.prepare()) return false
+        runCatching { primaryBridge.bringGameToFront() }
+            .onFailure { timber.log.Timber.w(it, "Could not bring the game to the foreground") }
+        return true
+    }
 
     suspend fun start(mode: DeviceMode) = mutex.withLock {
         primaryBridge.start()
@@ -215,9 +236,10 @@ class DeviceController(private val context: Context, private val scope: Coroutin
                 pts to elapsed
             }
             if (points != null) {
+                val (sx, sy) = primaryTouchScale()
                 val path = Path().apply {
-                    moveTo(points.first().first, points.first().second)
-                    for (i in 1 until points.size) lineTo(points[i].first, points[i].second)
+                    moveTo(points.first().first * sx, points.first().second * sy)
+                    for (i in 1 until points.size) lineTo(points[i].first * sx, points[i].second * sy)
                 }
                 dispatchPrimaryPath(path, duration)
             }
@@ -385,8 +407,20 @@ class DeviceController(private val context: Context, private val scope: Coroutin
         }
     }
     private suspend fun gesture(x1: Int, y1: Int, x2: Int, y2: Int, duration: Long) {
-        val path = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); lineTo(x2.toFloat(), y2.toFloat()) }
+        val (sx, sy) = primaryTouchScale()
+        val path = Path().apply { moveTo(x1 * sx, y1 * sy); lineTo(x2 * sx, y2 * sy) }
         dispatchPrimaryPath(path, duration)
+    }
+
+    /**
+     * 界面按 1280×720 发送主屏触摸；主屏为更高分辨率的横屏时按比例放大，竖屏等其他情况保持原样。
+     * The UI sends primary touches in 1280×720 space; scale them up for a larger landscape display, else keep them.
+     */
+    private fun primaryTouchScale(): Pair<Float, Float> {
+        val real = com.azurpilot.ghio.coredevice.accessibility.PrimaryDisplayDevice.size(context)
+            ?: return 1f to 1f
+        if (real.x <= real.y) return 1f to 1f
+        return real.x.toFloat() / DefaultDisplayConfig.WIDTH to real.y.toFloat() / DefaultDisplayConfig.HEIGHT
     }
 
     private suspend fun dispatchPrimaryPath(path: Path, duration: Long) = withContext(Dispatchers.Main) {

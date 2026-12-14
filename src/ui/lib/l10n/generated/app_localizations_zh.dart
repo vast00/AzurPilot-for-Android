@@ -1172,7 +1172,8 @@ class AppLocalizationsZh extends AppLocalizations {
   String get extrasSection => '附加内容';
 
   @override
-  String get primaryScreen720pHint => '必须将主屏幕分辨率设置为 720P 才可使用主屏模式';
+  String get primaryScreen720pHint =>
+      '主屏模式支持不低于 720P 的 16:9 主屏；其他分辨率会在运行期间自动切换为 16:9（需已授权 Shizuku、内置 ADB 或 Root）';
 
   @override
   String get updatesMirrorsSection => '软件更新';
@@ -3894,7 +3895,8 @@ class AppLocalizationsZhHant extends AppLocalizationsZh {
   String get extrasSection => '附加內容';
 
   @override
-  String get primaryScreen720pHint => '必須將主螢幕解析度設定為 720P 才可使用主屏模式';
+  String get primaryScreen720pHint =>
+      '主屏模式支援不低於 720P 的 16:9 主螢幕；其他解析度會在執行期間自動切換為 16:9（需已授權 Shizuku、內建 ADB 或 Root）';
 
   @override
   String get updatesMirrorsSection => '軟體更新';

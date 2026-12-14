@@ -19,15 +19,27 @@ import kotlin.concurrent.thread
 /**
  * 在 App 域内为 PRoot 提供主屏设备操作，串行处理同 UID 客户端请求。
  *
- * Provides primary-display operations (`ping`, `screencap`, `click`, `swipe`, `app_start`,
- * `app_stop`, `app_current`) to PRoot over an abstract Unix domain socket.
+ * Provides primary-display operations (`ping`, `screencap`, `click`, `swipe`, `drag`,
+ * `equipment_code_input`, `app_start`, `app_stop`, `app_current`) to PRoot over an abstract
+ * Unix domain socket.
+ *
+ * @param primarySelected 主屏模式是否已选中且就绪 / whether primary mode is selected and ready
+ * @param ensureResolution 主屏不是 16:9 时尝试切换，返回是否已可用 / switches a non-16:9 display, returning usability
  */
-internal class PrimaryDisplayBridge(private val primarySelected: () -> Boolean) {
+internal class PrimaryDisplayBridge(
+    private val primarySelected: () -> Boolean,
+    private val ensureResolution: suspend () -> Boolean,
+) {
     @Volatile
     private var listener: LocalServerSocket? = null
-    private val device by lazy { PrimaryDisplayDevice(primarySelected) }
+    private val device by lazy { PrimaryDisplayDevice(primarySelected, ensureResolution) }
 
     val isRunning: Boolean get() = listener != null
+
+    /** 任务开始前把游戏切回主屏前台。 / Brings the game back to the foreground before a run starts. */
+    suspend fun bringGameToFront() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) device.bringGameToFront()
+    }
 
     /** 幂等绑定监听器。 / Idempotently binds the primary-display abstract socket listener. */
     @Synchronized
@@ -81,7 +93,13 @@ internal class PrimaryDisplayBridge(private val primarySelected: () -> Boolean) 
             val request = JSONObject(line)
             val method = request.getString("method")
             if (method == "ping") {
-                response.put("primary", primarySelected())
+                val primary = primarySelected()
+                // 主屏装备码靠无障碍写入输入框，服务未连上时如实回报不支持。
+                // Primary-display equipment codes go through accessibility; report unsupported while disconnected.
+                val equipmentCode = primary && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    AccessibilityHelperService.connectedService != null
+                response.put("primary", primary)
+                    .put("capabilities", JSONObject().put("equipmentCode", equipmentCode))
             } else {
                 check(primarySelected()) { "Primary display mode is not selected" }
                 check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) { "Primary display needs Android 11 or later" }
@@ -95,6 +113,11 @@ internal class PrimaryDisplayBridge(private val primarySelected: () -> Boolean) 
                             device.startApp(ComponentName.createRelative(packageName, activity))
                         }
                         "app_stop" -> device.stopApp(readPackage(request))
+                        // 运行时会同时传 `enter: true`；主屏实现总会提交，忽略该字段。
+                        // The runtime also sends `enter: true`; the primary implementation always submits.
+                        "equipment_code_input" -> device.inputEquipmentCode(
+                            readPackage(request), request.getString("code").trim(),
+                        )
                         "screencap" -> {
                             val bytes = device.capture(readPackage(request))
                             response.put("width", WIDTH).put("height", HEIGHT)
@@ -111,6 +134,12 @@ internal class PrimaryDisplayBridge(private val primarySelected: () -> Boolean) 
                             request.getInt("x1"), request.getInt("y1"),
                             request.getInt("x2"), request.getInt("y2"),
                             request.getLong("duration"),
+                        )
+                        "drag" -> device.drag(
+                            readPackage(request),
+                            request.getInt("x1"), request.getInt("y1"),
+                            request.getInt("x2"), request.getInt("y2"),
+                            request.getLong("duration"), request.optLong("hold", 0L),
                         )
                         else -> error("Unknown primary display method: $method")
                     }
@@ -143,7 +172,8 @@ internal class PrimaryDisplayBridge(private val primarySelected: () -> Boolean) 
 
     companion object {
         val SOCKET_NAME = "${BuildConfig.APPLICATION_ID}.primary.v1"
-        private const val MAX_REQUEST_BYTES = 4096
+        /** 请求行上限，需放下最长装备码与 JSON 外壳。 / Request line cap, fitting the longest equipment code plus JSON. */
+        private const val MAX_REQUEST_BYTES = 8192
         private const val SOCKET_TIMEOUT_MS = 3_000
         private val PACKAGE_PATTERN = Regex("[A-Za-z][\\w]*(?:\\.[A-Za-z][\\w]*)+")
         private val COMPONENT_PATTERN = Regex("\\.?[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*")

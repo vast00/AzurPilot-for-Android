@@ -1186,7 +1186,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get primaryScreen720pHint =>
-      'メイン画面モードを使用するには、メイン画面の解像度を 720P に設定する必要があります';
+      'メイン画面モードは 720P 以上の 16:9 のメイン画面に対応しています。その他の解像度は実行中に自動で 16:9 に切り替わります（Shizuku、内蔵 ADB または Root の許可が必要です）';
 
   @override
   String get updatesMirrorsSection => 'ソフトウェア更新';

@@ -2369,7 +2369,7 @@ abstract class AppLocalizations {
   /// No description provided for @primaryScreen720pHint.
   ///
   /// In zh, this message translates to:
-  /// **'必须将主屏幕分辨率设置为 720P 才可使用主屏模式'**
+  /// **'主屏模式支持不低于 720P 的 16:9 主屏；其他分辨率会在运行期间自动切换为 16:9（需已授权 Shizuku、内置 ADB 或 Root）'**
   String get primaryScreen720pHint;
 
   /// No description provided for @updatesMirrorsSection.

@@ -1235,7 +1235,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get primaryScreen720pHint =>
-      'Primary display resolution must be set to 720P to use Primary Screen mode';
+      'Primary Screen mode supports 16:9 primary displays at 720P or higher; other resolutions switch to 16:9 automatically while running (requires Shizuku, built-in ADB or Root)';
 
   @override
   String get updatesMirrorsSection => 'Software updates';

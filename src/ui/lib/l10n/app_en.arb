@@ -392,7 +392,7 @@
   "virtualDisplaySection": "Control Mode",
   "keepAliveSection": "Security & Runtime",
   "extrasSection": "Extras",
-  "primaryScreen720pHint": "Primary display resolution must be set to 720P to use Primary Screen mode",
+  "primaryScreen720pHint": "Primary Screen mode supports 16:9 primary displays at 720P or higher; other resolutions switch to 16:9 automatically while running (requires Shizuku, built-in ADB or Root)",
   "updatesMirrorsSection": "Software updates",
   "ocrEngine": "OCR engine",
   "others": "Other",
