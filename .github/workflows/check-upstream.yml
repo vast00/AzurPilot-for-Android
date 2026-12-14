@@ -24,39 +24,41 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-      - name: Compare upstream dev with published release
+      - name: Compare upstream master with published release
         id: upstream
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          ref="$(git ls-remote https://github.com/wess09/AzurPilot.git refs/heads/dev | awk '{print $1}')"
-          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid AzurPilot dev ref: $ref" >&2; exit 1; }
+          # 镜像跟随上游 master 稳定线，与 Mirror 酱 Git Pack 通道一致。
+          # Images follow upstream master, the same line MirrorChyan publishes packs from.
+          ref="$(git ls-remote https://github.com/wess09/AzurPilot.git refs/heads/master | awk '{print $1}')"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid AzurPilot master ref: $ref" >&2; exit 1; }
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           published=''
-          mkdir -p .tmp/previous-release
+          mkdir -p tools/.cache/previous-release
           if gh release view azurpilot-android-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release download azurpilot-android-latest --repo "$GITHUB_REPOSITORY" \
-              --pattern latest.json --dir .tmp/previous-release
-            published="$(jq -r '.azurpilotCommit // empty' .tmp/previous-release/latest.json)"
+              --pattern latest.json --dir tools/.cache/previous-release
+            published="$(jq -r '.azurpilotCommit // empty' tools/.cache/previous-release/latest.json)"
           fi
           if [[ "$ref" == "$published" ]]; then
             {
               echo '### AzurPilot upstream check'
-              echo "- Upstream dev: \`$ref\`"
+              echo "- Upstream master: \`$ref\`"
               echo "- Published commit: \`$published\`"
               echo '- Build required: **false**'
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "AzurPilot dev is unchanged ($ref); skipping build."
+            echo "AzurPilot master is unchanged ($ref); skipping build."
             exit 0
           fi
           {
             echo '### AzurPilot upstream check'
-            echo "- Upstream dev: \`$ref\`"
+            echo "- Upstream master: \`$ref\`"
             echo "- Published commit: \`${published:-none}\`"
             echo '- Build required: **true**'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "AzurPilot dev changed: ${published:-<no release>} -> $ref"
+          echo "AzurPilot master changed: ${published:-<no release>} -> $ref"
           echo 'should_build=true' >> "$GITHUB_OUTPUT"
       - name: Keep scheduled workflows active
         id: heartbeat

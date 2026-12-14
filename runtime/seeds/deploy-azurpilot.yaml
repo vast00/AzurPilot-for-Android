@@ -1,0 +1,54 @@
+# 随 rootfs 出厂的上游部署配置种子：构建期安装为 /opt/azurpilot/config/deploy.yaml。
+# Factory seed of upstream deploy config installed to /opt/azurpilot/config/deploy.yaml.
+Deploy:
+  Git:
+    # 宿主「下载渠道」会覆盖 Repository 与 Branch：国内源用哨兵 git://git.pull/AzurPilot，
+    # Mirror 酱则把分支对齐到 master（它只发布 master 的 Git Pack）。
+    # The host download channel overrides Repository and Branch: the sentinel
+    # git://git.pull/AzurPilot means domestic mirrors, MirrorChyan aligns to master.
+    Repository: https://github.com/wess09/AzurPilot.git
+    Branch: master
+    GitExecutable: /usr/bin/git
+    GitProxy: null
+    SSLVerify: true
+    # 由宿主随 CDK 一起同步；未启用时保持 false。 / Synced by the host together with the CDK.
+    UseMirrorChyan: false
+    MirrorChyanCdk: null
+  Python:
+    PythonExecutable: ./.venv/bin/python
+    PypiMirror: https://pypi.org/simple
+    InstallDependencies: false
+  Adb:
+    AdbExecutable: /usr/bin/adb
+    ReplaceAdb: false
+    AutoConnect: false
+    InstallUiautomator2: false
+  Ocr:
+    UseOcrServer: false
+    StartOcrServer: false
+    OcrServerPort: 22268
+    OcrClientAddress: 127.0.0.1:22268
+  Update:
+    EnableReload: true
+    CheckUpdateInterval: 0
+    AutoRestartTime: null
+  Misc:
+    DiscordRichPresence: false
+  RemoteAccess:
+    # 远程访问使用 Cloudflare，局域网开关独立控制 WebUI 监听地址。
+    EnableRemoteAccess: false
+    RemoteAccessMode: cloudflare
+    CloudflareRegistry: https://remote.azurpilot.com
+    CloudflareDeviceId: ""
+  Webui:
+    # 默认仅监听回环地址，用户明确开启局域网访问后由宿主切换。
+    WebuiHost: 127.0.0.1
+    WebuiPort: 25548
+    Language: zh-CN
+    Theme: default
+    DpiScaling: true
+    Password: null
+    CDN: false
+    Run: null
+    WebuiSSLKey: null
+    WebuiSSLCert: null

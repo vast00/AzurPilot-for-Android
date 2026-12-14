@@ -1,0 +1,93 @@
+[versions]
+agp = "9.2.1"
+# 升级须与 AGP 9 的内置 Kotlin 保持兼容（钉版原因见根 build.gradle.kts）
+kotlin = "2.3.21"
+snakeyamlEngine = "2.9"
+camerax = "1.5.3"
+zxing = "3.5.4"
+
+# Runtime 首装/更新下载的归档解包：纯 Java 流式解 tar/xz（busybox tar 解硬链接必炸，不用）
+commonsCompress = "1.27.1"
+tukaaniXz = "1.10"
+
+coreKtx = "1.19.0"
+coreSplashscreen = "1.2.0"
+appcompat = "1.7.1"
+# alpha 渠道，升级时留意 API 变动
+biometric = "1.2.0-alpha05"
+lifecycle = "2.11.0"
+
+composeBom = "2026.05.01"
+glance = "1.1.1"
+
+koin = "4.2.1"
+
+# AzurPilot WebSocket 网关与 Release 分段下载共用网络栈。
+okhttp = "5.2.1"
+nanohttpd = "2.3.1"
+streamWebrtc = "1.3.10"
+
+timber = "5.0.1"
+
+kotlinxSerializationJson = "1.11.0"
+
+# 提权与 native 接入
+shizuku = "13.1.5"
+libsu = "6.0.0"
+
+junit = "4.13.2"
+junitVersion = "1.3.0"
+
+[libraries]
+androidx-test-runner = { module = "androidx.test:runner", version = "1.7.0" }
+adb-bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version = "1.86" }
+adb-boringssl = { module = "io.github.vvb2060.ndk:boringssl", version = "20250114" }
+hidden-api-bypass = { module = "org.lsposed.hiddenapibypass:hiddenapibypass", version = "6.1" }
+androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camerax" }
+androidx-camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camerax" }
+androidx-camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }
+androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
+androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
+androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
+androidx-glance = { group = "androidx.glance", name = "glance", version.ref = "glance" }
+androidx-glance-appwidget = { group = "androidx.glance", name = "glance-appwidget", version.ref = "glance" }
+androidx-glance-material3 = { group = "androidx.glance", name = "glance-material3", version.ref = "glance" }
+
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+nanohttpd = { group = "org.nanohttpd", name = "nanohttpd", version.ref = "nanohttpd" }
+nanohttpd-websocket = { group = "org.nanohttpd", name = "nanohttpd-websocket", version.ref = "nanohttpd" }
+stream-webrtc-android = { module = "io.getstream:stream-webrtc-android", version.ref = "streamWebrtc" }
+# 容器 DNS 的 DoH 主路由（#31）：RFC 8484 查询走 443，不受 UDP 53 拦截影响。
+okhttp-dnsoverhttps = { group = "com.squareup.okhttp3", name = "okhttp-dnsoverhttps", version.ref = "okhttp" }
+
+koin-android = { group = "io.insert-koin", name = "koin-android", version.ref = "koin" }
+
+timber = { group = "com.jakewharton.timber", name = "timber", version.ref = "timber" }
+
+kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
+
+# build-logic 里引 AGP / KGP 的 DSL 类型用；插件实现本体由根 build.gradle.kts 的 apply false 带上 classpath
+android-gradlePlugin = { group = "com.android.tools.build", name = "gradle", version.ref = "agp" }
+kotlin-gradlePlugin = { group = "org.jetbrains.kotlin", name = "kotlin-gradle-plugin", version.ref = "kotlin" }
+snakeyaml-engine = { group = "org.snakeyaml", name = "snakeyaml-engine", version.ref = "snakeyamlEngine" }
+
+shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
+shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
+libsu = { group = "com.github.topjohnwu.libsu", name = "core", version.ref = "libsu" }
+commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
+tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "tukaaniXz" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }

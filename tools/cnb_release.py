@@ -29,9 +29,17 @@ SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 FRONTEND = re.compile(r"frontend-[0-9a-f]{40}\.tar\.xz")
 VERSIONED_APK = re.compile(
-    r"AzurPilot-Android-\d+\.\d+\.\d+-((?:(?:arm64-v8a|x86_64)-)?(?:full|update))-[0-9a-f]{16}\.apk"
+    r"AzurPilot-Android-\d+\.\d+\.\d+-((?:(?:arm64-v8a|x86_64)-)?update)-[0-9a-f]{16}\.apk"
+)
+# 内置 Runtime 的 full APK 已停发；仅用于识别并清理历史残留，绝不保留。
+# Full APKs with the bundled runtime are retired; matched only to purge leftovers.
+RETIRED_FULL_APK = re.compile(
+    r"AzurPilot-Android-\d+\.\d+\.\d+-.*-full(-[0-9a-f]{16})?\.apk"
 )
 VERSIONED_RUNTIME = re.compile(r"(rootfs-(?:arm64-v8a|x86_64))-[0-9a-f]{16}\.tar\.xz")
+# avp2.<abi>.<序号>.<commit>.<image>：第三段序号决定整包更新，其余段仅作记录。
+# avp2.<abi>.<seq>.<commit>.<image>: only the third segment decides full-runtime updates.
+RUNTIME_VERSION = re.compile(r"avp2\.([\w-]+)\.(\d+)\.([0-9a-f]{6,40})\.([0-9a-f]{6,16})")
 LEGACY_APK = re.compile(r"AzurPilot-Android-(\d+\.\d+\.\d+)-.+\.apk")
 UPLOAD_WORKERS = 3
 UPLOAD_ATTEMPT_SECONDS = 90 * 60
@@ -48,16 +56,18 @@ def digest(path: Path, algorithm: str = "sha256") -> str:
 
 
 def asset_entries(manifest: dict) -> list[tuple[dict, str]]:
-    """要求正式 APK 与双架构 Runtime 齐全，兼容尚未提供按架构更新包的旧发布。
+    """要求纯净 APK 与双架构 Runtime 齐全，兼容尚未提供按架构更新包的旧发布。
 
-    Requires signed APKs and both runtime architectures, supporting older releases without
-    per-ABI update APKs.
+    Requires the pure APKs and both runtime architectures, supporting older releases without
+    per-ABI update APKs. Full APKs are retired and never appear in a current manifest.
     """
     version = manifest["versionName"]
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Invalid release version")
     if type(manifest.get("versionCode")) is not int or manifest["versionCode"] <= 0:
         raise ValueError("Invalid release version code")
+    if type(manifest.get("runtimeVersion")) is not int or manifest["runtimeVersion"] <= 0:
+        raise ValueError("Invalid runtime version")
     for key in ("appCommit", "androidHostCommit", "azurpilotCommit"):
         if not isinstance(manifest.get(key), str) or not SHA.fullmatch(manifest[key]):
             raise ValueError(f"Invalid release provenance: {key}")
@@ -66,9 +76,10 @@ def asset_entries(manifest: dict) -> list[tuple[dict, str]]:
     if "updateApks" in manifest and (not isinstance(manifest["updateApks"], dict)
                                      or any(abi not in manifest["updateApks"] for abi in ABIS)):
         raise ValueError("Missing per-ABI update APK metadata")
+    if "fullApks" in manifest:
+        raise ValueError("fullApks is retired; pure APKs ship without the bundled runtime")
     for abi in ABIS:
         entries.append((manifest["runtimes"][abi], f"rootfs-{abi}.tar.xz"))
-        entries.append((manifest["fullApks"][abi], f"AzurPilot-Android-{version}-{abi}-full.apk"))
         if "updateApks" in manifest:
             entries.append((manifest["updateApks"][abi], f"AzurPilot-Android-{version}-{abi}-update.apk"))
     resolved = []
@@ -101,13 +112,16 @@ def validate_source_urls(manifest: dict, github_repo: str, github_tag: str) -> N
 def retained_payload_names(assets: list[dict], current: set[str]) -> set[str]:
     """保留当前下载载荷、每种带哈希附件的最近两份旧文件及最近三版旧式 APK。
 
-    Keeps the current payloads, two recent hash-named predecessors per kind and three legacy APK versions.
+    Keeps the current payloads, two recent hash-named predecessors per kind and three legacy
+    APK versions. Retired full APKs are never retained.
     """
     retained = set(current)
     previous_by_kind = {}
     legacy_by_version = {}
     for asset in assets:
         name = asset["name"]
+        if RETIRED_FULL_APK.fullmatch(name):
+            continue
         match = VERSIONED_APK.fullmatch(name) or VERSIONED_RUNTIME.fullmatch(name)
         if match:
             if name not in current:
@@ -180,8 +194,16 @@ def prepare(source: Path, output: Path, github_repo: str, github_tag: str,
         path = source / filename
         if path.is_file():
             runtime = json.loads(path.read_text(encoding="utf-8"))
-            if (runtime.get("rootfs_arch") != abi or
-                    runtime.get("rootfs_version") != manifest["runtimes"][abi]["version"]):
+            # BUILD_MANIFEST 保留旧 rootfs_version（宿主不再读取）；发布清单的 avp2 串
+            # 必须与归档哈希和上游提交对得上，防止清单被改写后串包。
+            # BUILD_MANIFEST keeps its legacy rootfs_version (the host no longer reads
+            # it); the catalog's avp2 string must match the archive hash and upstream
+            # commit so a rewritten manifest cannot cross packages.
+            version = manifest["runtimes"][abi]["version"]
+            match = RUNTIME_VERSION.fullmatch(version) if isinstance(version, str) else None
+            if (runtime.get("rootfs_arch") != abi or match is None or
+                    match[1] != abi or match[3] != manifest["azurpilotCommit"][:12] or
+                    not version.endswith(f".{manifest['runtimes'][abi]['sha256'][:16]}")):
                 raise ValueError(f"Runtime manifest mismatch: {abi}")
             files[filename] = path
     # 旧 GitHub 发布只有一份 BUILD_MANIFEST，手动补传时保留它。
@@ -481,7 +503,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("download", "publish"))
     parser.add_argument("--source-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, default=Path(".tmp/cnb-release"))
+    parser.add_argument("--output-dir", type=Path, default=Path("tools/.cache/cnb-release"))
     parser.add_argument("--github-repo", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--github-tag", default="azurpilot-android-latest")
     parser.add_argument("--repo", default=CNB_REPOSITORY)
