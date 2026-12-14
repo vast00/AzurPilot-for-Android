@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import com.azurpilot.ghio.MainActivity
@@ -46,8 +47,8 @@ class HostService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification(RunnerActions.from(core.view.value)))
         wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:runtime").apply { acquire() }
         active.value = true
-        // 调度状态变化时刷新通知按钮；只在按钮组合变化时重发，避免日志刷屏时反复通知。
-        // Refresh the actions when the run state changes; re-post only when the action set changes.
+        // 调度或设备状态变化时刷新通知；只在按钮或文字变化时重发，避免日志刷屏时反复通知。
+        // Refresh on run/device state changes; re-post only when the actions or text change.
         notificationUpdates = scope.launch {
             core.view.map { RunnerActions.from(it) }.distinctUntilChanged().collect { actions ->
                 runCatching {
@@ -99,9 +100,29 @@ class HostService : Service() {
     private fun buildNotification(actions: RunnerActions): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
+        val content = getString(
+            when {
+                actions.running -> R.string.notification_content_running
+                actions.primary && actions.deviceReady -> R.string.notification_content_primary_ready
+                actions.primary -> R.string.notification_content_primary_waiting
+                else -> R.string.notification_content_runtime
+            },
+        )
         val builder = Notification.Builder(this, CHANNEL_ID).setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("AzurPilot").setContentText("正在管理本机运行环境").setOngoing(true)
+            .setContentTitle(getString(R.string.notification_host_title)).setContentText(content).setOngoing(true)
             .setContentIntent(open)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setOnlyAlertOnce(true)
+        // Android 16 起申请实时动态（置顶常驻通知）：固定在通知栏顶部并默认展开，开始/停止按钮直接可见；
+        // 用户关掉了本应用的实时动态时系统不会提升，仍按普通常驻通知显示。
+        // From Android 16, request a promoted ongoing (Live Update) notification: pinned to the top of the
+        // shade and expanded, so the start/stop action is visible at once. When the user disabled Live
+        // Updates for the app, the system does not promote it and it stays a regular ongoing notification.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            getSystemService(NotificationManager::class.java).canPostPromotedNotifications()
+        ) {
+            builder.extras.putBoolean(Notification.EXTRA_REQUEST_PROMOTED_ONGOING, true)
+        }
         if (actions.primary && actions.running) {
             val stopRunner = PendingIntent.getService(
                 this, 3, Intent(this, javaClass).setAction(ACTION_STOP_RUNNER), PendingIntent.FLAG_IMMUTABLE,
@@ -125,8 +146,14 @@ class HostService : Service() {
      * @property primary 已选择主屏（无障碍）模式 / primary (accessibility) mode is selected
      * @property running 调度器正在运行或启动中 / the scheduler is running or starting
      * @property canStart 可以从通知启动调度器 / the scheduler can be started from the notification
+     * @property deviceReady 设备已就绪（主屏模式即无障碍已连上） / the device is ready (accessibility connected in primary mode)
      */
-    private data class RunnerActions(val primary: Boolean, val running: Boolean, val canStart: Boolean) {
+    private data class RunnerActions(
+        val primary: Boolean,
+        val running: Boolean,
+        val canStart: Boolean,
+        val deviceReady: Boolean,
+    ) {
         companion object {
             fun from(snapshot: JsonObject): RunnerActions {
                 val device = HostSnapshotReader.deviceObj(snapshot)
@@ -138,7 +165,7 @@ class HostService : Service() {
                 val running = status == "running" || status == "starting"
                 val canStart = HostSnapshotReader.bool(snapshot, "local") && connected && status != null && !running &&
                     !HostSnapshotReader.bool(snapshot, "busy") && HostSnapshotReader.str(snapshot, "instance") != null
-                return RunnerActions(primary, running, canStart)
+                return RunnerActions(primary, running, canStart, HostSnapshotReader.isDeviceReady(snapshot))
             }
         }
     }

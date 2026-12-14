@@ -53,5 +53,10 @@
     <string name="notification_runner_start">開始</string>
     <string name="notification_runner_stop">停止</string>
     <string name="notification_runtime_stop">実行環境を停止</string>
+    <string name="notification_host_title">AzurPilot 実行環境を常駐中</string>
+    <string name="notification_content_running">スケジューラ実行中</string>
+    <string name="notification_content_primary_ready">メイン画面 16:9 · ユーザー補助に接続済み</string>
+    <string name="notification_content_primary_waiting">メイン画面モード：先にユーザー補助サービスをオンにしてください</string>
+    <string name="notification_content_runtime">ローカル実行環境を管理中</string>
     <string name="primary_resolution_required">メイン画面を 16:9 に自動で切り替えられませんでした。Shizuku、内蔵 ADB または Root を許可して再試行するか、メイン画面を手動で 16:9（1280×720 以上）に設定してください。</string>
 </resources>
