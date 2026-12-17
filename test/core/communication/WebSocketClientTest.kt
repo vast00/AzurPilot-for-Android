@@ -141,7 +141,8 @@ class WebSocketClientTest {
     @Test fun requestTimeoutDoesNotPoisonFollowingRequests(): Unit = runBlocking {
         Fixture().use { fixture ->
             fixture.connect()
-            assertFailsWith<TimeoutCancellationException> { fixture.client.request("hold") }
+            val failure = assertFailsWith<ApiException> { fixture.client.request("hold") }
+            assertEquals("TIMEOUT", failure.code)
             assertEquals(JsonObject(emptyMap()), fixture.client.request("echo"))
         }
     }
@@ -198,11 +199,42 @@ class WebSocketClientTest {
         } }
     }
 
+    @Test fun localSessionIgnoresUnreachableProxy(): Unit = runBlocking {
+        Fixture().use { fixture ->
+            val blocked = java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", 1))
+            val http = fixture.http.newBuilder().proxy(blocked).build()
+            val client = WebSocketClient(fixture.scope, http, retryDelayMs = 50)
+            try {
+                client.connect(Endpoint("local", fixture.endpoint().url, local = true))
+                withTimeout(3000) { client.state.first { it is ConnectionState.Connected } }
+                assertEquals(buildJsonObject {}, client.request("system.ping"))
+            } finally {
+                client.disconnect()
+            }
+        }
+    }
+
     @Test fun rejectsNonLocalPlaintextWebSocket() {
         assertFailsWith<IllegalArgumentException> {
             Endpoint("lan", "ws://192.168.1.4:22267/api/v1/ws", null, local = false)
         }
         val loopback = Endpoint("local", "ws://127.0.0.1:25548/api/v1/ws", null, local = true)
         assertTrue(loopback.local)
+    }
+
+    @Test fun requestTimeoutThrowsApiExceptionInsteadOfCancellation(): Unit = runBlocking {
+        Fixture().use { fixture ->
+            val client = WebSocketClient(fixture.scope, fixture.http, requestTimeoutMs = 80, handshakeTimeoutMs = 1500, retryDelayMs = 50, heartbeatIntervalMs = 5_000)
+            try {
+                client.connect(fixture.endpoint())
+                withTimeout(3000) { client.state.first { it is ConnectionState.Connected } }
+                val failure = assertFailsWith<ApiException> {
+                    client.request("hold")
+                }
+                assertEquals("TIMEOUT", failure.code)
+            } finally {
+                client.disconnect()
+            }
+        }
     }
 }

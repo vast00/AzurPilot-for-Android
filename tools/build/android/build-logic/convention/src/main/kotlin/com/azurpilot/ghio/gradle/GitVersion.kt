@@ -33,6 +33,16 @@ private val APP_VERSION_PATHS = listOf(
     ":/app", ":/flutter_ui", ":/src", ":/tools/build/android", ":/.github/workflows/rootfs.yml",
 )
 
+/** 派生仓（fork）设置的上游引用；上游自身不设置。 / The upstream ref a fork sets; upstream itself leaves it unset. */
+private fun Project.upstreamRef(): String? =
+    (findProperty("azurpilot.upstreamRef") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+
+private fun Project.git(workingDir: File, vararg args: String): String = providers.exec {
+    workingDir(workingDir)
+    commandLine("git", *args)
+    isIgnoreExitValue = true
+}.standardOutput.asText.get().trim()
+
 /**
  * 派生仓（fork）版本取自上游：设置 `azurpilot.upstreamRef` 后，取 HEAD 与该引用的合并基点，
  * 再取基点上最后一个改动应用输入（[APP_VERSION_PATHS]）的提交，与上游 CI 发布 APK 时用的提交
@@ -45,19 +55,30 @@ private val APP_VERSION_PATHS = listOf(
  * change the version.
  */
 private fun Project.versionRev(workingDir: File): String {
-    val ref = (findProperty("azurpilot.upstreamRef") as String?)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: return "HEAD"
-    fun git(vararg args: String) = providers.exec {
-        workingDir(workingDir)
-        commandLine("git", *args)
-        isIgnoreExitValue = true
-    }.standardOutput.asText.get().trim()
-    val base = git("merge-base", "HEAD", ref)
+    val ref = upstreamRef() ?: return "HEAD"
+    val base = git(workingDir, "merge-base", "HEAD", ref)
     check(base.matches(Regex("[0-9a-f]{40}"))) {
         "azurpilot.upstreamRef=$ref is not available; fetch upstream (git fetch origin) or set " +
             "APP_VERSION_NAME/APP_VERSION_CODE. / 找不到上游引用 $ref，请先 git fetch 上游或显式设置版本环境变量"
     }
-    return git("log", "-1", "--format=%H", base, "--", *APP_VERSION_PATHS.toTypedArray()).ifEmpty { base }
+    return git(workingDir, "log", "-1", "--format=%H", base, "--", *APP_VERSION_PATHS.toTypedArray()).ifEmpty { base }
+}
+
+/**
+ * 派生仓（fork）已合入的最新上游发布标签（如 `v2.0.0`）。上游 App 按版本名和 Mirror酱上的最新
+ * 发布比较来提示更新，fork 用同一个版本名，就和上游正式版一样：已合入的版本不提示，上游发了
+ * 更新的版本才提示。fork 不打自己的标签，所以 HEAD 可达的版本标签都来自上游。上游自身返回 null。
+ *
+ * The newest upstream release tag (e.g. `v2.0.0`) the fork has merged. The upstream app compares
+ * its version name with the latest release on MirrorChyan to offer updates; using the same name
+ * makes the fork behave like the official build: no prompt for the merged release, a prompt once
+ * upstream publishes a newer one. The fork never tags, so version tags reachable from HEAD are
+ * upstream's. Returns null for upstream itself.
+ */
+private fun Project.forkReleaseTag(workingDir: File): String? {
+    upstreamRef() ?: return null
+    return git(workingDir, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD")
+        .takeIf { VERSION_TAG_REGEX.matches(it) }
 }
 
 private fun Project.gitCommitTime(workingDir: File, rev: String): Long = providers.exec {
@@ -79,6 +100,9 @@ internal fun Project.gitVersionCode(): Int {
         return it.toInt().also { code -> require(code > 0) { "APP_VERSION_CODE must be positive" } }
     }
     val workingDir = versionGitWorkingDir()
+    // fork 合入了上游发布标签时，取该标签提交的时间，与上游发布的 APK 版本号一致。
+    // When the fork merged an upstream release tag, use that tag's commit time, matching the released APK.
+    forkReleaseTag(workingDir)?.let { return gitCommitTime(workingDir, "$it^{commit}").toInt() }
     val own = gitCommitTime(workingDir, versionRev(workingDir))
     return own.toInt()
 }
@@ -97,17 +121,27 @@ private const val VERSION_BASE = "1.3"
 private const val VERSION_SCHEME_START_COUNT = 303L
 
 /**
- * 返回 `1.3.<X>` 版本名；运行时版本由 rootfs 清单独立记录。
+ * 返回版本名：优先环境变量 `APP_VERSION_NAME`，其次当前 HEAD 上的版本 Tag（去掉 `v` 前缀），
+ * 最后回退到 `1.3.<X>`；运行时版本由 rootfs 清单独立记录。
  *
- * Returns a `1.3.<X>` version name; the runtime version is tracked by the rootfs manifest.
+ * Returns the APK version name: `APP_VERSION_NAME` first, then an exact version tag on `HEAD`
+ * (without the leading `v`), falling back to `1.3.<X>`.
  */
+private val VERSION_TAG_REGEX = Regex("^v?([0-9]+\\.[0-9]+\\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?)$")
+
 internal fun Project.gitVersionName(): String {
     System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
     val workingDir = versionGitWorkingDir()
-    val rev = versionRev(workingDir)
+    forkReleaseTag(workingDir)?.let { tag -> return VERSION_TAG_REGEX.matchEntire(tag)!!.groupValues[1] }
+    val tags = providers.exec {
+        workingDir(workingDir)
+        commandLine("git", "tag", "--points-at", "HEAD", "--sort=-creatordate")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }
+    tags.firstNotNullOfOrNull { VERSION_TAG_REGEX.matchEntire(it)?.groupValues?.get(1) }?.let { return it }
     val commits = providers.exec {
         workingDir(workingDir)
-        commandLine("git", "rev-list", "--count", rev)
+        commandLine("git", "rev-list", "--count", versionRev(workingDir))
         isIgnoreExitValue = true
     }.standardOutput.asText.get().trim().toLongOrNull() ?: 0L
     val x = (commits - VERSION_SCHEME_START_COUNT).coerceAtLeast(0L)

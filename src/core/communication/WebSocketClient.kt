@@ -79,11 +79,8 @@ class WebSocketClient(
                     val selected = endpoint.resolve(failedRoutes.keys)
                     route = selected
                     ensureActive()
-                    val transport = when {
-                        selected.bypassProxy -> directClient
-                        endpoint.local -> client
-                        else -> remoteClient
-                    }
+                    // Loopback must work with a broken system proxy or an offline PAC server.
+                    val transport = if (endpoint.local || selected.bypassProxy) directClient else remoteClient
                     val socket = transport.newWebSocket(Request.Builder().url(selected.url).build(), listener(session))
                     session.socket = socket
                     try {
@@ -107,9 +104,9 @@ class WebSocketClient(
                                 while (isActive) {
                                     delay(heartbeatIntervalMs)
                                     try { call(session, "system.ping", JsonObject(emptyMap())) }
-                                    catch (cancelled: CancellationException) {
-                                        if (cancelled is TimeoutCancellationException) session.finish(ApiException("HEARTBEAT_TIMEOUT", "AP 心跳超时"))
-                                        else throw cancelled
+                                    catch (failure: ApiException) {
+                                        if (failure.code == "TIMEOUT") session.finish(ApiException("HEARTBEAT_TIMEOUT", "AP 心跳超时"))
+                                        else session.finish(failure)
                                         break
                                     }
                                     catch (failure: Exception) { session.finish(failure); break }
@@ -242,7 +239,12 @@ class WebSocketClient(
         try {
             val message = buildJsonObject { put("v", 1); put("type", "request"); put("id", id); put("method", method); put("params", params) }
             if (session.socket?.send(message.toString()) != true) throw ApiException("OFFLINE", "AP is not connected")
-            return withTimeout(requestTimeoutMs) { response.await() }
+            return try {
+                withTimeout(requestTimeoutMs) { response.await() }
+            } catch (timeout: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                throw ApiException("TIMEOUT", "AP 请求超时 (${requestTimeoutMs}ms)")
+            }
         } finally { session.pending.remove(id) }
     }
 

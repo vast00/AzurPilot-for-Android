@@ -1366,6 +1366,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get grantInstallPermission => '授予安装权限';
 
   @override
+  String get sourceRestartHint => '切换下载源或更换 Mirror 酱 CDK 后，应用将自动重启，运行中的任务会暂停。';
+
+  @override
   String get downloadChannel => '下载渠道';
 
   @override
@@ -4087,6 +4090,10 @@ class AppLocalizationsZhHant extends AppLocalizationsZh {
 
   @override
   String get grantInstallPermission => '授予安裝權限';
+
+  @override
+  String get sourceRestartHint =>
+      '切換下載來源或更換 Mirror 醬 CDK 後，應用程式會自動重新啟動，執行中的任務會暫停。';
 
   @override
   String get downloadChannel => '下載渠道';
