@@ -22,12 +22,41 @@ if os.environ.get("AZURPILOT_ANDROID") == "1":
     install_equipment()
 
     try:
-        from android_dock_scroll import install as install_dock_scroll
+        import android_patch_guard as patch_guard
 
-        install_dock_scroll()
-    except ImportError as error:
-        # 旧 APK 同步的运行时可能没有这个文件：缺失时跳过，不影响其余启动设置。
-        print(f'[azurpilot] android_dock_scroll overlay unavailable, skipped: {error}', file=sys.stderr)
+        patch_guard.install()
+    except Exception as error:
+        # 核对机制装不上就无法确认 fork 补丁有效：禁止导入调度器入口，宁可启动失败也不带病运行。
+        # Without the guard the fork's patches cannot be confirmed: block the scheduler entry.
+        print(f'[azurpilot] android_patch_guard unavailable, scheduler blocked: {error}', file=sys.stderr)
+        sys.modules['alas'] = None
+    else:
+        # fork 自己的补丁：装不上或没生效时由 patch_guard 停用相关任务。
+        # The fork's own patches: the guard stops the tasks that need one that is not in effect.
+        try:
+            import android_dock_scroll
+
+            android_dock_scroll.install()
+            patch_guard.register(android_dock_scroll.PATCH_NAME, android_dock_scroll.COMMANDS,
+                                 android_dock_scroll.verify)
+        except Exception as error:
+            patch_guard.fail('船坞回顶', ('gems_farming', 'three_oil_low_cost', 'ambush11'), error)
+
+        try:
+            import android_equipment_check
+
+            android_equipment_check.install()
+            patch_guard.register(android_equipment_check.PATCH_NAME, android_equipment_check.COMMANDS,
+                                 android_equipment_check.verify)
+        except Exception as error:
+            patch_guard.fail('装备检查', ('gems_farming',), error)
+
+        try:
+            import android_primary_display
+
+            patch_guard.register(android_primary_display.PATCH_NAME, None, android_primary_display.verify)
+        except Exception as error:
+            patch_guard.fail('主屏通道', None, error)
 
     from android_device import install as install_device
 

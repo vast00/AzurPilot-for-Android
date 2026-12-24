@@ -4,12 +4,15 @@ Routes primary-display accessibility capture, gestures, and app lifecycle over `
 """
 
 from functools import cached_property, wraps
+import importlib
 import inspect
 import json
 import os
 import socket
 import time
 
+PATCH_NAME = '主屏通道'
+TARGET_MODULE = 'module.device.method.azurpilot_android'
 SOCKET_ENV = 'AZURPILOT_PRIMARY_SOCKET'
 LOCAL_VIRTUAL_BRIDGE = '127.0.0.1:22301'
 WIDTH, HEIGHT, CHANNELS = 1280, 720, 3
@@ -187,6 +190,7 @@ def patch_ap_module(module):
         except RequestHumanTakeover as error:
             raise ScriptError('Clipboard read needs the built-in Shizuku service') from error
 
+    call_ok._android_primary_route = True
     backend._azurpilot_android_call_ok = call_ok
 
     # 新版上游等待装备码预览时会读虚拟屏 displayId 并经 shell 补发回车；主屏桥的 ping 没有
@@ -206,6 +210,29 @@ def patch_ap_module(module):
                 return original_display_id.__get__(self, type(self))
             return original_display_id
 
+        display_id._android_primary_route = True
         backend.azurpilot_android_display_id = property(display_id)
 
     backend._android_primary_adapter = True
+
+
+def verify(command, config=None):
+    """核对 fork 加在主屏通道上的部分是否生效：装备码路由、带停留的拖动、主屏 displayId。
+
+    Verifies the fork's additions to the primary route: equipment-code routing, the holding drag, and
+    the primary displayId.
+    """
+    if not os.environ.get(SOCKET_ENV):
+        return []
+    backend = importlib.import_module(TARGET_MODULE).AzurPilotAndroid
+    found = []
+    if not getattr(backend, '_android_primary_adapter', False):
+        found.append('主屏通道没有挂上')
+    if not getattr(getattr(backend, '_azurpilot_android_call_ok', None), '_android_primary_route', False):
+        found.append('装备码路由没有挂上')
+    if not callable(getattr(backend, 'android_drag_hold', None)):
+        found.append('带停留的拖动没有挂上')
+    display_id = inspect.getattr_static(backend, 'azurpilot_android_display_id', None)
+    if not getattr(getattr(display_id, 'fget', None), '_android_primary_route', False):
+        found.append('主屏 displayId 没有挂上')
+    return found

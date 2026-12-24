@@ -10,8 +10,8 @@
 3. 截图找第一条卡片行顶边，与写死网格比较；偏差超过容差就重拖，最多 3 次；
 4. 仍未对齐时，本次选船的扫描都返回空结果，宁可这次不选船也不按错位读数选错船。
 清空筛选（_dock_reset）、单纯的收藏、排序、筛选设置都不滑动；同一次选船内没有改变排序或筛选的
-重复扫描（如等心情）不再重复拖动。不平移任何网格；跨页的 DockScanner 不受影响。缺少目标时只告警
-跳过，仅在 Android 运行时安装延迟导入钩子，不改写热更源码。
+重复扫描（如等心情）不再重复拖动。不平移任何网格；跨页的 DockScanner 不受影响。缺少目标时不挂，
+由 verify 报告给 android_patch_guard 停用相关任务；仅在 Android 运行时安装延迟导入钩子，不改写热更源码。
 
 Dock force-to-top before picking ships: only while GemsFarming picks a vanguard
 (get_common_rarity_dd) or a flagship (get_common_rarity_cv), before the first scan and before the
@@ -23,15 +23,20 @@ top edge and compares it with the grid, retrying up to three times, and (4) when
 makes the scans of that pick return nothing so no ship is picked from misread cards. Clearing the
 filter (_dock_reset) and plain favourite, sort or filter settings never scroll, and repeated scans
 within one pick without a sort or filter change do not drag again. No grid is ever moved;
-DockScanner is untouched. Missing targets only warn; installs lazy import hooks only in the Android
-runtime.
+DockScanner is untouched. Missing targets are left unpatched and reported by verify() so
+android_patch_guard disables the tasks that need them; installs lazy import hooks only in the
+Android runtime.
 """
 
 import functools
+import importlib
 import importlib.abc
 import importlib.machinery
 import sys
 
+PATCH_NAME = '船坞回顶'
+# 会选船的任务 / Tasks that pick ships.
+COMMANDS = ('gems_farming', 'three_oil_low_cost', 'ambush11')
 DOCK_TARGET = 'module.retire.dock'
 SCANNER_TARGET = 'module.retire.scanner'
 SELECTION_TARGET = 'module.campaign.fleet_selection'
@@ -241,6 +246,7 @@ def patch_dock(module):
             if SELECTION['main'] is self:
                 SELECTION['pending'] = True
             return result
+        setter._android_dock_setter = True
         return setter
 
     for name in SETTERS:
@@ -292,6 +298,29 @@ def patch_scanner(module):
                 # 跨页扫描自己按空白行重新定位，不参与选船回顶。
                 inner._android_no_align = True
         dock_scanner.__init__ = dock_scanner_init
+
+
+def verify(command, config=None):
+    """核对回顶所需的各处是否都挂上，返回问题列表。 / Lists every part of the patch that is not in effect."""
+    found = []
+    dock_module = importlib.import_module(DOCK_TARGET)
+    if getattr(dock_module, 'DOCK_SCROLL', None) is None:
+        found.append('缺少 DOCK_SCROLL')
+    dock = getattr(dock_module, 'Dock', None)
+    found.extend(f'Dock.{name} 没有挂上' for name in SETTERS
+                 if not getattr(getattr(dock, name, None), '_android_dock_setter', False))
+    scanner = getattr(importlib.import_module(SCANNER_TARGET), 'ShipScanner', None)
+    if not getattr(scanner, '_android_dock_align_adapter', False):
+        found.append('ShipScanner.scan 没有挂上')
+    pickers = [(SELECTION_TARGET, 'FleetSelectionMixin', 'get_common_rarity_cv')]
+    if command != 'ambush11':
+        pickers += [(GEMS_TARGET, 'GemsFarming', 'get_common_rarity_cv'),
+                    (GEMS_TARGET, 'GemsFarming', 'get_common_rarity_dd')]
+    for target, owner, method in pickers:
+        picker = getattr(getattr(importlib.import_module(target), owner, None), method, None)
+        if not getattr(picker, '_android_dock_pick', False):
+            found.append(f'{owner}.{method} 没有挂上')
+    return found
 
 
 def patch_ap_module(module):
